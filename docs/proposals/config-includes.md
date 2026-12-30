@@ -412,13 +412,17 @@ Existing configs may use a local directory as `repo:` (for example
 
 ### Paths inside hook definitions
 
-Includes do not change where hooks run. Every hook, whatever file defined it,
-runs in its project directory, and `entry`, `files`, `exclude`, `args`, and
-`language: script` paths are interpreted against the project, exactly as if the
-hook were written in the main config. An included local hook with
-`entry: ./scripts/lint.sh` runs the project's `scripts/lint.sh`, not a script
-next to the included file. The reference docs must say this explicitly, because
-people will expect paths relative to the included file.
+Includes do not change where hooks run or how their paths resolve. Every hook,
+whatever file defined it, behaves exactly as if it were written in the main
+config: it runs in its project directory, and `files`, `exclude`, and paths in
+`args` are interpreted against the project. For `language: script`, the script
+is looked up in the project for a `repo: local` hook, and in the hook
+repository's clone for a remote hook, as today.
+
+An included local hook with `entry: ./scripts/lint.sh` therefore runs the
+project's `scripts/lint.sh`, not a script next to the included file. The
+reference docs must say this explicitly, because people will expect paths
+relative to the included file.
 
 ## Merge semantics
 
@@ -571,6 +575,9 @@ are stable.
   opt-in decide which client fetches the URL for every other project, so the
   result would depend on which project resolved first. Distinct pairs are
   fetched concurrently, bounded by the existing internal concurrency limit.
+- The outcome of each fetch, including a stale fallback, is kept in memory until
+  the process ends, and every later resolution reuses it, whatever the TTL. All
+  hooks of a run therefore see the same content.
 
 ### Integrity pinning
 
@@ -686,7 +693,7 @@ example after a clock change, is stale.
   `last_failure`. Until the **retry delay** has passed, the stale entry is used
   without a request, and the stale-fallback warning is printed with the
   recorded cause. The retry delay is the TTL or 300 seconds, whichever is
-  shorter, so a TTL of `0` retries every time. `--refresh` ignores the delay. A
+  shorter, so a TTL of `0` retries on every run. `--refresh` ignores the delay. A
   `last_failure` in the future is ignored.
 - A `200` with valid content or a `304` removes `last_failure`. Before recording
   a failure, `prek` reads the entry again and skips the write if its
@@ -932,7 +939,12 @@ updates them.
 
 Every include problem is a hard error for the project that owns it. A hard
 error means the command exits with the normal error status **before any hook is
-cloned, installed, or executed** for the affected invocation. Hard errors are:
+cloned, installed, or executed** for the affected invocation. This covers the
+includes of every project being run. The `check-hooks-apply` and
+`check-useless-excludes` meta hooks also read config files outside that set, and
+only do so while the run is in progress. An include problem in one of those
+files fails that meta hook with the same error text, and other hooks may already
+have run. Hard errors are:
 
 - invalid include entries, such as a bad scheme, user info, a malformed digest,
   unknown table keys, `path` and `url` together, a Git include without `rev`,
@@ -979,7 +991,7 @@ resolution, so editing one takes effect on the next run without `--refresh`.
 | `prek util yaml-to-toml` | Converts `includes` entries, both string and table forms. Included files are not converted or fetched. |
 | `prek try-repo` | Unaffected. The generated config has no includes. |
 | Shell completion | Cache-only resolution. Missing sources are skipped, and hooks from local, already cached remote, and already cloned Git includes are offered. |
-| `check-hooks-apply`, `check-useless-excludes` meta hooks | Same as `run`, without `--refresh`. These hooks build a new `Project` from each config file they receive (`load_meta_projects`), which can belong to a project the surrounding `run` did not resolve, so they cannot rely on the cache being populated. For the run's own projects the entries were just resolved, so they are fresh or within the retry delay, and no further request is made unless the TTL is `0`. |
+| `check-hooks-apply`, `check-useless-excludes` meta hooks | Same as `run`, without `--refresh`. These hooks build a new `Project` from each config file they receive (`load_meta_projects`), which can belong to a project the surrounding `run` did not resolve, so they cannot rely on the cache being populated. What the run already fetched is reused, so only includes it did not resolve can cause a request or a clone, and those are resolved under the store lock. An include error fails the meta hook, see [Error model](#error-model). |
 
 ### Staged configuration check
 
@@ -1535,7 +1547,8 @@ requests.
 #### Remote cache and freshness
 
 `includes.rs`. These tests and the other `includes.rs` groups use a temp `Store`
-and a local server.
+and a local server. Unless a test says otherwise, each resolution starts without
+remembered fetches, like a new `prek` process.
 
 - `fetch_miss_populates_cache`: the entry and blob exist, and the blob name
   equals its digest.
@@ -1890,6 +1903,12 @@ local Git repository that works as a `repo:` source, so no server is needed.
 - `meta_hook_resolves_include_of_unselected_config`: `check-hooks-apply`
   receives a config with a remote include that the surrounding run did not
   resolve, fetches it, and checks its hooks.
+- `meta_hook_reuses_fetched_include`: with a TTL of `0`, `check-hooks-apply` on
+  the run's own config causes no second request, and sees the content of the
+  first one even when the server's content changed in between.
+- `meta_hook_include_error_fails_only_that_hook`: a broken include in a config
+  outside the run fails `check-hooks-apply` with the include error, and the
+  other hooks still report their results.
 - `mutable_rev_warning_names_include_source`.
 - `unknown_key_warning_names_include_source`.
 
@@ -2087,8 +2106,9 @@ today's behavior.
   - the integration group "Clean-worktree check",
   - the integration group "Other commands", except
     `validate_config_holds_store_lock`,
-    `validate_config_without_remote_includes_takes_no_lock`, and
-    `meta_hook_resolves_include_of_unselected_config`
+    `validate_config_without_remote_includes_takes_no_lock`,
+    `meta_hook_resolves_include_of_unselected_config`, and
+    `meta_hook_reuses_fetched_include`
     (`validate_config_with_includes` only for its local parts),
   - `update_ignores_included_repos` from the integration group "`prek update`",
   - a temporary `unsupported_include_source_is_error` test, which PRs 3 and 5
@@ -2175,8 +2195,9 @@ today's behavior.
     `remote_include_path_repo_is_error` from the integration group "Hard
     errors",
   - the integration group "Caching and upstream changes",
-  - `validate_config_with_includes` and
-    `meta_hook_resolves_include_of_unselected_config` from the integration group
+  - `validate_config_with_includes`,
+    `meta_hook_resolves_include_of_unselected_config`, and
+    `meta_hook_reuses_fetched_include` from the integration group
     "Other commands" (`validate_config_with_includes` only for its remote
     parts),
   - `cache_gc_skips_include_sweep_when_config_unparsable` in `tests/cache.rs`,
