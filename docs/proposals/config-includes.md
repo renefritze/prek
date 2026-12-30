@@ -267,9 +267,12 @@ Table rules, all enforced during parsing so errors carry a line and column:
     would make every public include fail behind one. The resolver therefore
     skips the filter for exactly one name: the host of the proxy that applies
     to `https` URLs. It is read once, when the client is built, with
-    `hyper_util::client::proxy::matcher::Matcher::from_system()`. The exemption
-    is by name, so the redirect policy refuses a hop to that same host.
-    Otherwise a remote include could use it to reach the proxy machine.
+    `hyper_util::client::proxy::matcher::Matcher::from_system()`, and compared
+    without regard to case. The exemption is by name, so it must not become a
+    way to reach the proxy machine itself. The redirect policy refuses a hop to
+    that host. A public configured URL that names it is refused before the first
+    request, because with a matching `NO_PROXY` it would connect directly through
+    the unfiltered lookup. The error suggests `private_network = true`.
   - When an HTTP or HTTPS proxy is configured, the proxy resolves the include's
     host name, so the resolver filter cannot see the final address. The
     redirect-policy checks still apply, and the reference docs say that further
@@ -713,7 +716,8 @@ waits for the network.
 | pinned | blob missing or corrupt | failure | **Error.** |
 
 "Failure" means a DNS, connect, TLS, or timeout error, a non-`200` status, a
-rejected redirect, or a body over the size limit.
+rejected redirect, a public URL that names the proxy host, or a body over the
+size limit.
 
 Invalid content with a cached copy is handled like a network failure. An
 upstream typo would otherwise block every consumer's commits within one TTL.
@@ -1013,12 +1017,22 @@ untracked-file gap today. The helper can cover them too, and that is noted as a
 separate fix rather than folded into this proposal.
 
 A shared config may also live in a Git submodule, whose files are not in the
-outer index. Such a path gets both checks in the submodule's own repository,
-with the outer repository's Git environment variables removed. The submodule's
-entry in the outer repository is checked as well, with
-`git diff --ignore-submodules=dirty`, so an unstaged submodule update blocks the
-run but an unrelated edit inside the submodule does not. Nested submodules
-repeat this at each level.
+outer index. The outer commit records only which submodule commit is checked
+out, so the include has to match that commit, and being staged inside the
+submodule is not enough. A path in a submodule is checked in two places:
+
+- In the submodule's own repository, with the outer repository's Git environment
+  variables removed. The path must be in the index and must not differ from the
+  submodule's `HEAD` (`git diff HEAD`), which covers staged, unstaged, and newly
+  added files.
+- In the outer repository, the submodule's own entry must have no unstaged
+  change, with `git diff --ignore-submodules=dirty`. An unstaged submodule
+  update blocks the run, but an unrelated edit inside the submodule does not.
+
+With nested submodules, the entry of an inner submodule is itself a path in a
+submodule, so it is compared with `HEAD` too, with the same
+`--ignore-submodules=dirty`. Only the outermost entry is compared with the
+index, because that is what the next commit records.
 
 ### Cache GC
 
@@ -1254,10 +1268,16 @@ The updater matches `rev` sites to configured entries by position today:
 A config with a block-style Git include therefore breaks `prek update` unless
 the mapping changes. This is required even apart from updating includes:
 
-- **YAML:** each `rev:` line belongs to its enclosing top-level key, which is
-  the last column-0 `key:` line before it. Lines under `repos` map to remote
-  repositories in order, and lines under `includes` map to Git includes in
-  order, whichever section comes first in the file.
+- **YAML:** sites are found by structure, from the events of `granit-parser`,
+  the parser `serde-saphyr` uses. A site is a `rev` key of an item directly
+  under the root key `repos` or `includes`, and the event gives its line. Sites
+  under `repos` map to remote repositories in order, and sites under `includes`
+  map to Git includes in order, whichever section comes first in the file.
+  Columns and spelling don't matter, so a config whose root mapping is indented
+  as a whole, or that writes `"repos":`, works as it does today. Text that only
+  looks like a site, such as a `rev:` line inside a multi-line string, is not
+  counted. Rewriting itself stays line-based and keeps the existing regex, so a
+  site can be rewritten only when its line matches that regex.
 - **YAML anchors and aliases:** a `rev` can live outside `repos`:
 
   ```yaml
@@ -1271,10 +1291,9 @@ the mapping changes. This is required even apart from updating includes:
   ```
 
   The current positional updater rewrites such a file correctly, and section
-  mapping would not. Anchors and aliases are detected from the events of
-  `granit-parser`, the parser `serde-saphyr` uses, and not with a regex, so `&`
-  and `*` inside strings and comments don't count. When a file contains any
-  anchor or alias:
+  mapping would not. Anchors and aliases are detected from the same parser events,
+  so `&` and `*` inside strings and comments don't count. When a file contains
+  any anchor or alias:
   - If it has no Git includes and no pinned HTTPS includes, the updater uses
     today's positional mapping over all `rev:` lines. That is exactly the
     current behavior, so no existing config regresses.
@@ -1286,15 +1305,14 @@ the mapping changes. This is required even apart from updating includes:
   inline tables in `includes = [...]`, and `[[includes]]` tables. The `rev =`
   detection in `read_frozen_refs` uses the same sections, so frozen comments
   line up.
-- `sha256:` lines under `includes` in YAML, and `sha256` keys in the same TOML
-  sections, map to pinned HTTPS includes in order, the same way.
-- If the number of `rev` sites under `includes` doesn't match the number of
-  Git includes, for example because of flow-style
-  `- {repo: ..., rev: ..., path: ...}`, the updater warns once that Git include
-  revisions in that file can't be updated, and still updates `repos`. The same
-  applies to `sha256` sites and pinned HTTPS includes, and, under `--freeze`,
-  to Git includes written as TOML inline tables. The existing all-or-nothing
-  behavior for `repos` is unchanged.
+- `sha256` keys under `includes` in YAML and in the same TOML sections map to
+  pinned HTTPS includes in order, the same way.
+- If a `rev` site under `includes` can't be rewritten, for example because of
+  flow-style `- {repo: ..., rev: ..., path: ...}`, the updater warns once that
+  Git include revisions in that file can't be updated, and still updates
+  `repos`. The same applies to `sha256` sites and pinned HTTPS includes, and,
+  under `--freeze`, to Git includes written as TOML inline tables. The existing
+  all-or-nothing behavior for `repos` is unchanged.
 - Rewriting a `rev` in a TOML inline table only replaces the string value and
   never sets a comment decoration on it, because a comment there would end the
   inline table early.
@@ -1614,6 +1632,9 @@ and a local server.
 - `proxy_host_exempt_from_resolver_filter`: with a proxy given by a host name
   that resolves to a loopback address, a public include is fetched through the
   proxy. The same address behind any other name is still dropped.
+- `public_url_naming_proxy_host_refused`: with a proxy host that `NO_PROXY` also
+  lists, a public include on that host is refused before any request, in any
+  letter case. With `private_network = true` it is fetched directly.
 - `redirect_to_proxy_host_refused`: from a public configured URL, a hop to the
   proxy's host name is refused before any request is sent to it.
 - `non_public_configured_url_stays_on_host`: a loopback configured URL is
@@ -1661,6 +1682,11 @@ and a local server.
   entry.
 - `yaml_rev_sites_includes_after_repos`.
 - `yaml_rev_sites_git_includes_only`: no remote repositories.
+- `yaml_rev_sites_any_layout`: a root mapping indented as a whole, a quoted
+  `"repos":` key, and list items at the same indentation as their key each find
+  the same sites.
+- `yaml_rev_sites_ignore_multiline_strings`: a `rev:` line inside a block scalar
+  is not a site.
 - `yaml_rev_sites_ignore_non_git_includes`: string, local, and remote entries
   next to one Git include, and only its line counts.
 - `yaml_flow_style_git_include_skipped`: the result says include revisions can't
@@ -1835,8 +1861,11 @@ local Git repository that works as a `repo:` source, so no server is needed.
 - `committed_include_under_symlinked_dir_passes`: an include below a symlinked
   directory, with the link and the file committed, does not block the run.
 - `include_in_submodule_staged_check`: a committed include in a submodule passes,
-  also with an unrelated edit in the submodule. An edited include, an untracked
-  include, and an unstaged submodule update each block the run.
+  also with an unrelated edit in the submodule. An include that is edited, edited
+  and staged, newly added and staged, or untracked in the submodule blocks the
+  run, and so does an unstaged submodule update. An include in a nested
+  submodule blocks the run when the inner submodule's entry is staged but not
+  committed.
 - `untracked_local_include_blocks_run`: a local include created but never added
   fails the clean-worktree check.
 - `untracked_symlink_include_blocks_run`: an untracked symlink to a tracked
@@ -1952,7 +1981,7 @@ These guard existing behavior, and each maps to a risk this change introduces:
 | A broken upstream file blocks commits, or is hidden | `invalid_content_not_cached` and `broken_upstream_does_not_poison_cache`. |
 | `prek update` writes to the wrong file | `update_ignores_included_repos` and `update_bumps_git_include_rev`. |
 | A Git include breaks `prek update` rev mapping | `update_repos_next_to_git_include`, `yaml_rev_sites_includes_before_repos`, `yaml_rev_sites_includes_after_repos`, `yaml_rev_sites_git_includes_only`, `yaml_rev_sites_ignore_non_git_includes`, `yaml_flow_style_git_include_skipped`, `read_frozen_refs_is_section_aware`, and `update_with_flow_style_git_include`. |
-| `prek update` output changes for configs without includes | Existing `tests/update.rs` snapshots pass unchanged. |
+| `prek update` output changes for configs without includes | Existing `tests/update.rs` snapshots pass unchanged, plus `yaml_rev_sites_any_layout`. |
 | `prek update` modifies local include files | `update_ignores_included_repos`, plus a byte-for-byte check in `update_git_include_to_latest_tag`. |
 | GC deletes caches still in use | The `tests/cache.rs` additions. |
 | Git include reads files outside its checkout | `relative_include_path_rejects_escape` and `git_include_path_escape_is_error`. |
@@ -1961,9 +1990,10 @@ These guard existing behavior, and each maps to a risk this change introduces:
 | GC deletes include caches of a config it cannot parse, or changes the `repos/` sweep | `cache_gc_repo_sweep_unchanged_when_config_unparsable` and `cache_gc_skips_include_sweep_when_config_unparsable`. |
 | Git include reads fail for tag and branch revs | `git_include_reads_head_of_shallow_clone`. |
 | `--freeze` corrupts TOML inline tables | `toml_include_rev_frozen_comment`. |
-| A remote include reaches services on the user's machine or network | `redirect_to_non_public_https_refused`, `resolver_drops_non_public_addresses`, `non_public_configured_url_stays_on_host`, and `classify_destination`. |
+| A remote include reaches services on the user's machine or network | `redirect_to_non_public_https_refused`, `resolver_drops_non_public_addresses`, `non_public_configured_url_stays_on_host`, `public_url_naming_proxy_host_refused`, and `classify_destination`. |
 | Configs using YAML anchors stop updating | `update_yaml_anchor_rev_without_includes`. |
 | An unstaged symlink change bypasses the clean-worktree check | `staged_check_symlinked_include`. |
+| Hooks run from a submodule config that the commit does not contain | `include_in_submodule_staged_check`. |
 | The clean-worktree check rejects committed includes | `committed_include_under_symlinked_dir_passes` and `include_in_submodule_staged_check`. |
 | An untracked local include bypasses the clean-worktree check | `untracked_local_include_blocks_run` and `untracked_symlink_include_blocks_run`. |
 | DNS answers change a remote include's trust class | `private_network_requires_opt_in` and `rebinding_after_first_fetch_refused`. |
@@ -2005,9 +2035,9 @@ A refactor of `crates/prek/src/cli/update/`, as described in
 `render_updated_yaml_config`, and `render_updated_toml_config`. It lands before
 any include support so the refactor can be reviewed against unchanged output.
 Output is unchanged for every config `prek update` accepts today. The one
-visible difference is that configs with `rev:` lines under other top-level
-keys, such as an `x-` key holding notes, stop failing with a count mismatch,
-because those lines no longer count as repository sites. This does not apply to
+visible difference is that configs with `rev:` lines that don't belong to a
+repository, under another top-level key such as `x-notes` or inside a multi-line
+string, stop failing with a count mismatch. This does not apply to
 YAML files with anchors or aliases, which keep the positional mapping and
 today's behavior.
 
