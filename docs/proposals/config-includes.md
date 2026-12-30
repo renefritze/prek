@@ -519,11 +519,19 @@ Error format:
 error: Hook `ruff` is defined in more than one configuration source of project `.`:
   - `https://example.com/org/prek/python.yaml`: repos[0].hooks[1] (id)
   - `.pre-commit-config.yaml`: repos[2].hooks[0] (id)
-hint: Hook ids and aliases must be unique across a configuration and its includes. Remove one of the definitions, or give it a different `id` or `alias`.
+hint: Hook ids must be unique across a configuration and its includes. Remove one of the definitions, or stop including the file that contains it.
 ```
 
+The hint depends on what collides, because not every change helps:
+
+- **Two `id`s:** one definition has to go, as in the hint above. An `alias` does
+  not help, because the `id` stays a selector name, and the `id` of a remote,
+  `meta`, or `builtin` hook is fixed by whoever defines the hook. When one of the
+  hooks is from a `repo: local`, the hint adds that its `id` can be renamed.
+- **An `alias` is involved:** the hint says to change or remove that `alias`.
+
 When several names collide, all of them are reported in one error, sorted by
-the order of their first definition. The ordering is deterministic so snapshots
+the order of their first definition, and each hint that applies is printed once. The ordering is deterministic so snapshots
 are stable.
 
 ## Remote includes
@@ -593,15 +601,18 @@ Remote includes are cached in the store, under `CacheBucket::Prek`:
 
 ```text
 $PREK_HOME/cache/prek/includes/
-├── entries/<url-key>.json   # one per normalized URL
+├── entries/<url-key>.json   # one per normalized URL and trust class
 └── blobs/<sha256>           # raw content, named by its digest
 ```
 
-`<url-key>` is the hex SHA-256 of the normalized URL string. For an entry
-fetched with `private_network = true`, `#private` is appended to the URL before
-hashing. URLs with fragments are rejected, so this can't collide with a real
-URL, and content one project fetched from a private address is never served
-from the cache to a project without the opt-in. An entry file looks like this:
+`<url-key>` is the hex SHA-256 of the normalized URL string. For a non-public
+include, `#private` is appended to the URL before hashing. URLs with fragments
+are rejected, so this can't collide with a real URL. For unpinned includes,
+content one project fetched from a private address is therefore never served from
+the cache to a project without the opt-in. Pinned includes are looked up by
+digest alone, so they can share a blob whichever project fetched it. That is
+safe, because the project chose exactly those bytes. An entry file looks like
+this:
 
 ```json
 {
@@ -732,7 +743,9 @@ of hand-running `curl | sha256sum`.
 
 - Each pinned include's URL is fetched with the network, ignoring the TTL and
   the cached entry, with the same client, size limit, and timeouts as a first
-  fetch. Each distinct URL is fetched once per invocation.
+  fetch. Each distinct pair of URL and trust class is fetched once per
+  invocation, as in [Fetching](#fetching), so one project's `private_network`
+  opt-in never supplies another project's pin.
 - The new content must parse and validate as an included file, with the same
   code used during resolution. If it does not, or the fetch fails, that include
   fails like a hook repository whose candidate fails validation: the error is
@@ -1118,8 +1131,17 @@ source.
 /// One entry of the top-level `includes` list, as written in the config.
 pub(crate) enum Include {
     Local { path: PathBuf },
-    Remote { url: reqwest::Url, sha256: Option<Sha256Digest> },
+    Remote { url: reqwest::Url, sha256: Option<Sha256Digest>, trust: TrustClass },
     Git { repo: RemoteRepo, path: RelativeIncludePath },
+}
+
+/// Which destinations a remote include may reach.
+pub(crate) enum TrustClass {
+    /// Every hop and connection must be public.
+    Public,
+    /// A non-public literal, `localhost`, or `private_network = true`. Must stay
+    /// on the configured host and port.
+    NonPublic,
 }
 
 /// A configuration file included by a project.
@@ -1138,6 +1160,11 @@ pub(crate) enum ConfigSource {
     GitInclude { repo: String, rev: String, path: PathBuf },
 }
 ```
+
+`TrustClass` is computed once, when the entry is parsed, from the URL's host and
+`private_network`, following [Remote URL rules](#remote-url-rules). It is the
+only record of that decision: it selects the HTTP client, and together with the
+URL it keys fetches, cache entries, and pin updates.
 
 `RelativeIncludePath` is a newtype whose constructor rejects absolute paths and
 paths that escape the root after normalization. Once an `Include::Git` exists,
@@ -1311,7 +1338,7 @@ struct ConfigRevisions {
   calls the same Git include reader as resolution, with the candidate revision
   as the tree-ish, and runs the included-file parser.
 - HTTPS pins are not `RepoTarget`s, because they have no revisions to select
-  from. A separate `update_include_pins` step fetches each pinned URL once,
+  from. A separate `update_include_pins` step fetches each pinned pair of URL and `TrustClass` once,
   validates the content, stores the blob, and fills `ConfigRevisions.pins`. It
   reuses the fetch and validation code in `includes.rs` and the output lines in
   `display.rs`.
@@ -1408,6 +1435,10 @@ requests.
   paths, and `file://`, `git+https://`, and `s3://` strings are parse errors.
 - `reject_include_url_fragment`: string and table forms with `#frag` are parse
   errors, and the error message does not echo the fragment.
+- `parse_include_trust_class`: `private_network = true` on a host name, a
+  loopback URL, and a private IP literal give `NonPublic`. A host name without
+  the key or with `private_network = false`, and a public IP literal, give
+  `Public`.
 - `include_format_from_url_path`: `a.toml`, `a.toml?token=x`, `a.yaml`, `a`, and
   `a.TOML`.
 - `config_without_includes_defaults_empty`: regression guard. The existing
@@ -1475,6 +1506,9 @@ requests.
   behavior.
 - `collision_error_lists_all_names_in_definition_order`: snapshot of the whole
   message.
+- `collision_hint_matches_kind`: snapshots of the hint for two remote `id`s, a
+  remote and a local `id`, an `id` and an `alias`, two aliases, and an error
+  that needs more than one hint.
 - `collision_ignores_hook_name`: equal `name` values with different `id`s are
   fine.
 - `collision_git_include_vs_other_sources`: a `GitInclude` source against the
@@ -1664,6 +1698,10 @@ and a local server.
 - `update_pin_repairs_missing_blob`: with an unchanged digest and a deleted or
   corrupted blob, `prek update` reports up to date and the blob exists and
   verifies afterwards. `--dry-run` still writes nothing.
+- `update_pins_key_on_trust_class`: two projects pin the same URL, one with
+  `private_network = true`, and the host resolves only to a private address. The
+  first pin is updated, the second project's include fails, and its pin is
+  unchanged.
 
 ### Integration tests
 
@@ -1834,6 +1872,8 @@ and, for HTTPS pins, a local server.
 - `update_ignores_included_repos`: only main config revs change, the include
   file is byte-identical afterwards, and the warning naming the local include
   and its repository count is in the snapshot.
+- `update_repos_next_to_git_include`: a hook repository is updated in a config
+  that also has a Git include, for block-style YAML and TOML `[[includes]]`.
 - `update_bumps_git_include_rev`: `prek update` moves the include `rev` to the
   newest tag, and the include file in the source repository is not touched.
 - `update_git_include_to_latest_tag`: YAML and TOML configs.
@@ -1911,7 +1951,7 @@ These guard existing behavior, and each maps to a risk this change introduces:
 | Silent pin loss from typos | `reject_include_unknown_table_key`. |
 | A broken upstream file blocks commits, or is hidden | `invalid_content_not_cached` and `broken_upstream_does_not_poison_cache`. |
 | `prek update` writes to the wrong file | `update_ignores_included_repos` and `update_bumps_git_include_rev`. |
-| A Git include breaks `prek update` rev mapping | `yaml_rev_sites_includes_before_repos`, `yaml_rev_sites_includes_after_repos`, `yaml_rev_sites_git_includes_only`, `yaml_rev_sites_ignore_non_git_includes`, `yaml_flow_style_git_include_skipped`, `read_frozen_refs_is_section_aware`, and `update_with_flow_style_git_include`. |
+| A Git include breaks `prek update` rev mapping | `update_repos_next_to_git_include`, `yaml_rev_sites_includes_before_repos`, `yaml_rev_sites_includes_after_repos`, `yaml_rev_sites_git_includes_only`, `yaml_rev_sites_ignore_non_git_includes`, `yaml_flow_style_git_include_skipped`, `read_frozen_refs_is_section_aware`, and `update_with_flow_style_git_include`. |
 | `prek update` output changes for configs without includes | Existing `tests/update.rs` snapshots pass unchanged. |
 | `prek update` modifies local include files | `update_ignores_included_repos`, plus a byte-for-byte check in `update_git_include_to_latest_tag`. |
 | GC deletes caches still in use | The `tests/cache.rs` additions. |
@@ -1927,7 +1967,7 @@ These guard existing behavior, and each maps to a risk this change introduces:
 | The clean-worktree check rejects committed includes | `committed_include_under_symlinked_dir_passes` and `include_in_submodule_staged_check`. |
 | An untracked local include bypasses the clean-worktree check | `untracked_local_include_blocks_run` and `untracked_symlink_include_blocks_run`. |
 | DNS answers change a remote include's trust class | `private_network_requires_opt_in` and `rebinding_after_first_fetch_refused`. |
-| One project's `private_network` opt-in applies to another project | `fetch_dedup_keys_on_trust_class`. |
+| One project's `private_network` opt-in applies to another project | `fetch_dedup_keys_on_trust_class` and `update_pins_key_on_trust_class`. |
 | A stalled resolver blocks a commit | `outer_deadline_covers_dns`. |
 | An outage slows down every commit | `failed_refresh_delays_retry` and `retry_delay_capped_by_ttl`. |
 | Includes stop working behind a corporate proxy | `proxy_host_exempt_from_resolver_filter`. |
@@ -1945,13 +1985,15 @@ own tests and docs, so it can ship in a release without the ones after it.
 | -- | -- | -- | -- |
 | 1 | Section-aware `rev` mapping in `prek update` | none | about 1 day |
 | 2 | `includes` key, full entry syntax, local includes | none | 3 to 4 days |
-| 3 | Git includes | 2 | about 2 days |
-| 4 | `prek update` for Git include `rev`s | 1, 3 | about 1 day |
+| 3 | Git includes | 1, 2 | about 2 days |
+| 4 | `prek update` for Git include `rev`s | 3 | about 1 day |
 | 5 | HTTPS includes, cache, and pinning | 2 | 3 to 4 days |
 | 6 | `prek update` for HTTPS pins | 1, 5 | about 1 day |
 
-PRs 1 and 2 can be developed in parallel. PR 5 only needs PR 2, so it can
-proceed alongside PRs 3 and 4. Git includes come before HTTPS includes because
+PRs 1 and 2 can be developed in parallel. PR 3 needs both: without the
+section-aware mapping, `prek update` counts a Git include's `rev` as a hook
+repository's and aborts. PR 5 only needs PR 2, so it can proceed alongside PRs 3
+and 4. Git includes come before HTTPS includes because
 they are cheaper, reuse the existing clone store, and already cover private
 configuration.
 
@@ -2034,6 +2076,10 @@ today's behavior.
 - `validate-config` takes the `Store` and holds its lock while resolving
   configs with Git includes. PR 3 is the first PR in which validation writes to
   the store.
+- `prek update` keeps updating `repos` in configs with Git includes, and fails
+  for files that combine them with YAML anchors or aliases. Until PR 4, it leaves
+  Git include `rev`s unchanged and prints one warning per config file that says
+  so.
 - Tests:
   - `mutable_rev_warning_covers_git_include` from the unit group "Included file
     validation",
@@ -2047,6 +2093,10 @@ today's behavior.
   - `cache_gc_repo_sweep_unchanged_when_config_unparsable` in `tests/cache.rs`,
   - `cache_gc_keeps_git_include_clone` and
     `cache_gc_removes_git_include_clone_after_removal`,
+  - `update_repos_next_to_git_include` and
+    `update_yaml_anchor_with_git_include_is_error` from the integration group
+    "`prek update`", and a temporary `update_warns_git_includes_unchanged` test,
+    which PR 4 replaces,
   - the Git part of `completion_offers_included_hook_ids`,
   - the regression rows for checkout escapes and hook repository clones.
 
@@ -2058,9 +2108,11 @@ today's behavior.
   place from PR 1.
 - Tests:
   - the unit group "`prek update` targets and validation", except
-    `update_pin_repairs_missing_blob`,
+    `update_pin_repairs_missing_blob` and `update_pins_key_on_trust_class`,
   - the integration group "`prek update`", except
     `update_ignores_included_repos`, `update_yaml_anchor_rev_without_includes`,
+    `update_repos_next_to_git_include`,
+    `update_yaml_anchor_with_git_include_is_error`,
     `update_https_pin_moves_to_current_content`, `update_https_pin_up_to_date`,
     `update_https_pin_invalid_content_fails`,
     `update_https_pin_ignores_unpinned`, `update_https_pin_dry_run`, and
@@ -2074,6 +2126,9 @@ today's behavior.
   size limit, the `RemoteInclude` source, `PREK_INCLUDE_CACHE_TTL`, cache GC
   for include entries and blobs, and the HTTPS parts of the security docs.
 - The `TestHttpServer` helper in `tests/common/mod.rs`.
+- Until PR 6, `prek update` leaves pins unchanged and prints one warning per
+  config file that says so, covered by a temporary
+  `update_warns_https_pins_unchanged` test, which PR 6 replaces.
 - Tests:
   - the unit group "Remote cache and freshness",
   - the unit group "Remote pinning",
@@ -2106,8 +2161,8 @@ today's behavior.
 - Tests:
   - `sha256_sites_map_to_pinned_includes` from the unit group "`prek update`
     rewriting",
-  - `update_pin_repairs_missing_blob` from the unit group "`prek update` targets
-    and validation",
+  - `update_pin_repairs_missing_blob` and `update_pins_key_on_trust_class` from
+    the unit group "`prek update` targets and validation",
   - `update_https_pin_moves_to_current_content`, `update_https_pin_up_to_date`,
     `update_https_pin_invalid_content_fails`,
     `update_https_pin_ignores_unpinned`, `update_https_pin_dry_run`, and
