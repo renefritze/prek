@@ -219,8 +219,9 @@ Table rules, all enforced during parsing so errors carry a line and column:
   - its scheme is plain `http`, unless the configured URL is itself a loopback
     `http` URL and the hop keeps the same host and port, which local
     development servers and the test suite rely on;
-  - the configured URL is public and the hop's host is a non-public IP literal
-    or `localhost` (see the classification below);
+  - the configured URL is public and the hop's host is a non-public IP literal,
+    `localhost`, or the configured proxy's own host (see the classification
+    below);
   - the configured URL is non-public and the hop changes host or port.
 
   Checking only `response.url()` would be too late, because the request would
@@ -261,10 +262,18 @@ Table rules, all enforced during parsing so errors carry a line and column:
     internal service.
   - The two cases use two lazily built clients that share every other
     setting. No DNS resolution happens before the request.
-  - When an HTTP or HTTPS proxy is configured, the proxy resolves host names,
-    so the resolver filter cannot see the final address. The redirect-policy
-    checks on IP literals and `localhost` still apply, and the reference docs
-    say that further protection then relies on the proxy's own policy.
+  - `reqwest` also uses the client's resolver to find the proxy itself.
+    Corporate proxies usually have private addresses, so filtering that lookup
+    would make every public include fail behind one. The resolver therefore
+    skips the filter for exactly one name: the host of the proxy that applies
+    to `https` URLs. It is read once, when the client is built, with
+    `hyper_util::client::proxy::matcher::Matcher::from_system()`. The exemption
+    is by name, so the redirect policy refuses a hop to that same host.
+    Otherwise a remote include could use it to reach the proxy machine.
+  - When an HTTP or HTTPS proxy is configured, the proxy resolves the include's
+    host name, so the resolver filter cannot see the final address. The
+    redirect-policy checks still apply, and the reference docs say that further
+    protection then relies on the proxy's own policy.
 - The file format is chosen from the extension of the URL path, ignoring the
   query string. A `.toml` path is parsed as TOML. Everything else
   is parsed as YAML. This matches how `load_config` treats local files.
@@ -535,8 +544,9 @@ are stable.
   indefinitely. The total timeout is 30 seconds when there is no usable cached
   copy, and 5 seconds when revalidating a stale entry. Revalidation sits on the
   commit path and has a fallback, so a dead VPN or a captive portal should cost
-  a few seconds once per TTL, not half a minute. Both values are parameters of
-  the fetch function so tests can use short values.
+  a few seconds, not half a minute. The [retry delay](#freshness) keeps that
+  cost from repeating on every commit during an outage. Both values are
+  parameters of the fetch function so tests can use short values.
 - Responses larger than 1 MiB are rejected. The limit is checked against
   `Content-Length` when present and enforced while streaming.
 - Any status other than `200` is a failure, except `304` on a conditional
@@ -600,9 +610,17 @@ from the cache to a project without the opt-in. An entry file looks like this:
   "sha256": "3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
   "fetched_at": 1790000000,
   "etag": "\"5f2b-1a\"",
-  "last_modified": "Tue, 22 Sep 2026 08:00:00 GMT"
+  "last_modified": "Tue, 22 Sep 2026 08:00:00 GMT",
+  "last_failure": {
+    "at": 1790003700,
+    "cause": "error sending request for url (https://example.com/org/prek/python.yaml)"
+  }
 }
 ```
+
+`last_failure` is optional. It records the last failed refresh of an entry that
+still has usable content, see [Freshness](#freshness). `cause` is the text shown
+in the warning, with the URL's query redacted like everywhere else.
 
 Writes must be crash-safe and safe when several processes run at once:
 
@@ -623,7 +641,10 @@ sees an entry paired with the wrong content. Every read re-hashes the blob,
 which is cheap at 1 MiB or less. A blob whose hash does not match its name is
 treated as missing, as if the cache had been tampered with or truncated. An
 entry that is missing, cannot be parsed, or has an unknown `version` is treated
-as a cache miss and logged at debug level. It is not an error.
+as a cache miss and logged at debug level. It is not an error. An entry whose
+blob is missing or corrupt is a cache miss too, so its `etag` and
+`last_modified` are not sent: a `304` would confirm content that is no longer
+there.
 
 A pinned include looks up `blobs/<pin>` directly and does not need an entry. So
 two URLs serving identical bytes share one blob, and a pinned include keeps
@@ -646,19 +667,32 @@ example after a clock change, is stale.
 - Revalidating a stale entry sends `If-None-Match` and `If-Modified-Since` when
   the entry has an `etag` or `last_modified`. A `304` response rewrites the
   entry with a new `fetched_at` and keeps the blob.
+- When a refresh fails or returns invalid content, `fetched_at` stays as it is,
+  because the content was not confirmed, and the failure is written to
+  `last_failure`. Until the **retry delay** has passed, the stale entry is used
+  without a request, and the stale-fallback warning is printed with the
+  recorded cause. The retry delay is the TTL or 300 seconds, whichever is
+  shorter, so a TTL of `0` retries every time. `--refresh` ignores the delay. A
+  `last_failure` in the future is ignored.
+- A `200` with valid content or a `304` removes `last_failure`. Before recording
+  a failure, `prek` reads the entry again and skips the write if its
+  `fetched_at` changed, so a slow failure never replaces another process's
+  successful refresh.
 
 A fresh entry never touches the network, so a normal commit makes no HTTP
-requests while the TTL holds.
+requests while the TTL holds. During an outage, at most one run per retry delay
+waits for the network.
 
 ### Resolution matrix
 
 | Pin | Cache state | Network result | Outcome |
 | -- | -- | -- | -- |
 | none | fresh, no `--refresh` | not contacted | Use cached content. |
+| none | stale, within the retry delay, no `--refresh` | not contacted | **Warn** with the recorded cause and use cached content. |
 | none | stale or `--refresh` | `200`, valid | Update the cache and use the new content. |
 | none | stale or `--refresh` | `304` | Update `fetched_at` and use cached content. |
-| none | stale or `--refresh` | failure | **Warn** and use cached content. |
-| none | stale or `--refresh` | `200`, invalid content | **Warn** and use cached content. The cache is left unchanged. |
+| none | stale or `--refresh` | failure | **Warn**, record the failure, and use cached content. |
+| none | stale or `--refresh` | `200`, invalid content | **Warn**, record the failure, and use cached content. The cached content and `fetched_at` are left unchanged. |
 | none | missing | `200`, valid | Cache and use it. |
 | none | missing | `200`, invalid content | **Error.** Nothing is cached. |
 | none | missing | failure | **Error.** |
@@ -673,10 +707,11 @@ rejected redirect, or a body over the size limit.
 Invalid content with a cached copy is handled like a network failure. An
 upstream typo would otherwise block every consumer's commits within one TTL.
 The warning includes the parse or validation error, so the broken file is not
-hidden. Because the entry's `fetched_at` is not updated, every run keeps
-revalidating and warning until upstream is fixed. The same applies when new
-content requires a newer `prek` through `minimum_prek_version`: the old
-content keeps working and the warning says to upgrade.
+hidden. Because the entry's `fetched_at` is not updated, every run keeps warning
+until upstream is fixed, but it only fetches again once the retry delay has
+passed. The same applies when new content requires a newer `prek` through
+`minimum_prek_version`: the old content keeps working and the warning says to
+upgrade.
 
 The stale-fallback warning is printed once per URL per invocation:
 
@@ -927,7 +962,7 @@ resolution, so editing one takes effect on the next run without `--refresh`.
 | `prek util yaml-to-toml` | Converts `includes` entries, both string and table forms. Included files are not converted or fetched. |
 | `prek try-repo` | Unaffected. The generated config has no includes. |
 | Shell completion | Cache-only resolution. Missing sources are skipped, and hooks from local, already cached remote, and already cloned Git includes are offered. |
-| `check-hooks-apply`, `check-useless-excludes` meta hooks | Same as `run`, without `--refresh`. These hooks build a new `Project` from each config file they receive (`load_meta_projects`), which can belong to a project the surrounding `run` did not resolve, so they cannot rely on the cache being populated. For the run's own projects the entries are fresh and no request is made. |
+| `check-hooks-apply`, `check-useless-excludes` meta hooks | Same as `run`, without `--refresh`. These hooks build a new `Project` from each config file they receive (`load_meta_projects`), which can belong to a project the surrounding `run` did not resolve, so they cannot rely on the cache being populated. For the run's own projects the entries were just resolved, so they are fresh or within the retry delay, and no further request is made unless the TTL is `0`. |
 
 ### Staged configuration check
 
@@ -938,27 +973,39 @@ an unstaged main config would. Local includes outside the worktree, remote
 includes, and Git includes are not checked. The check uses the parsed
 `includes` paths and does not need network resolution.
 
-`git::files_not_staged` (`crates/prek/src/git.rs`) only runs `git diff`, which
-does not report untracked files. A new local include that was never added
-would therefore pass, while its hooks run and the file is missing from the
-commit. Include paths are also checked with a new `git::files_not_in_index`
-helper (`git ls-files -z -- <paths>`, compared against the input), and an
-untracked include fails with the same "not staged" error. Main config files
-have the same gap today; the helper can cover them too, and that is noted as a
+A local include may be a symlink, or sit under a symlinked directory. Git tracks
+a symlink as an entry of its own and never looks through one. For a path under
+a symlinked directory, `git diff` reports nothing when the link is retargeted,
+and `git ls-files` prints nothing even when everything is committed. Neither the
+path as written nor its canonical form is therefore enough to check.
+
+Instead, the include's path is resolved one component at a time, the way the
+operating system does it. That gives every symlink passed on the way, including
+the targets of chained links, and the regular file at the end. Each of these
+that lies inside the worktree is checked, and the others are skipped, the same
+as a regular include outside the worktree. Containment is decided against the
+canonical worktree root. Every checked path is then a real index entry, and must
+pass two checks:
+
+- It has no unstaged changes, using the existing `git::files_not_staged`
+  (`crates/prek/src/git.rs`). This covers an edited file and a retargeted link.
+- It is in the index, using a new `git::files_not_in_index` helper
+  (`git ls-files -z -- <paths>`, compared against the input).
+  `files_not_staged` only runs `git diff`, which does not report untracked
+  files. A new local include that was never added would otherwise pass, while
+  its hooks run and the file is missing from the commit.
+
+Both failures use the same "not staged" error. Main config files have the same
+untracked-file gap today. The helper can cover them too, and that is noted as a
 separate fix rather than folded into this proposal.
 
-A local include may be a symlink, or sit under a symlinked directory. Checking
-only the path as written would miss unstaged edits to the target, and checking
-only the target would miss an unstaged change to the link itself. So both are
-checked:
-
-- the lexical path as written, when it lies inside the worktree, which covers
-  the symlink entries, and
-- the canonical path (`dunce::canonicalize`), when it lies inside the worktree,
-  which covers the file that is actually read.
-
-Each path that lies outside the worktree is skipped, the same as a regular
-include outside the worktree.
+A shared config may also live in a Git submodule, whose files are not in the
+outer index. Such a path gets both checks in the submodule's own repository,
+with the outer repository's Git environment variables removed. The submodule's
+entry in the outer repository is checked as well, with
+`git diff --ignore-submodules=dirty`, so an unstaged submodule update blocks the
+run but an unrelated edit inside the submodule does not. Nested submodules
+repeat this at each level.
 
 ### Cache GC
 
@@ -1184,12 +1231,22 @@ the mapping changes. This is required even apart from updating includes:
   the last column-0 `key:` line before it. Lines under `repos` map to remote
   repositories in order, and lines under `includes` map to Git includes in
   order, whichever section comes first in the file.
-- **YAML anchors and aliases:** a `rev` can live outside `repos`, for example in
-  `x-repo: &repo {repo: ..., rev: ...}` merged into a `repos` item with
-  `<<: *repo`. The current positional updater rewrites such a file correctly,
-  and section mapping would not. Anchors and aliases are detected from the YAML
-  parser's event stream (saphyr, which `serde_saphyr` builds on), not with a
-  regex, so `&` and `*` inside strings don't count. When a file contains any
+- **YAML anchors and aliases:** a `rev` can live outside `repos`:
+
+  ```yaml
+  x-repo: &repo
+    repo: https://github.com/org/hooks
+    rev: v1.0.0
+  repos:
+    - <<: *repo
+      hooks:
+        - id: lint
+  ```
+
+  The current positional updater rewrites such a file correctly, and section
+  mapping would not. Anchors and aliases are detected from the events of
+  `granit-parser`, the parser `serde-saphyr` uses, and not with a regex, so `&`
+  and `*` inside strings and comments don't count. When a file contains any
   anchor or alias:
   - If it has no Git includes and no pinned HTTPS includes, the updater uses
     today's positional mapping over all `rev:` lines. That is exactly the
@@ -1283,7 +1340,12 @@ struct ConfigRevisions {
   section-aware `rev` and `sha256` mapping, Git include targets, include
   validation, HTTPS pin updates, the local include warning, and include labels
   in output.
+- `crates/prek/src/git.rs`: `files_not_in_index`, and running both staged
+  checks in a submodule.
 - `crates/prek-consts/src/env_vars.rs`: `PREK_INCLUDE_CACHE_TTL`.
+- `Cargo.toml` and `crates/prek/Cargo.toml`: `hyper-util` with its system proxy
+  matcher, and `granit-parser`. Both are already in `Cargo.lock` through
+  `reqwest` and `serde-saphyr`, and become direct dependencies.
 - `prek.schema.json`: regenerated with `PREK_GENERATE=1`.
 - Docs: see [Documentation](#documentation).
 
@@ -1431,6 +1493,18 @@ and a local server.
 - `stale_entry_replaced_on_200`.
 - `stale_entry_network_failure_falls_back`: returns a `Stale` outcome carrying
   the age and the cause.
+- `failed_refresh_delays_retry`: after a failed refresh, and separately after
+  invalid content, the next resolution makes no request and returns a `Stale`
+  outcome with the recorded cause. A `last_failure` older than the retry delay
+  or in the future, and `--refresh`, each send a request again. A `304` and a
+  valid `200` remove `last_failure`.
+- `retry_delay_capped_by_ttl`: with a TTL of 60 the delay is 60 seconds, with the
+  default TTL it is 300, and with a TTL of `0` every resolution retries.
+- `failed_refresh_keeps_newer_entry`: a failure does not overwrite an entry whose
+  `fetched_at` changed while the request was running.
+- `corrupt_unpinned_blob_sends_no_conditional_headers`: a stale entry with an
+  `etag` and a missing or corrupt blob is fetched without `If-None-Match`, and
+  is an error when the fetch fails.
 - `refresh_revalidates_fresh_unpinned`.
 - `future_fetched_at_is_stale`: an entry fetched "in the future" is revalidated.
 - `corrupt_entry_json_is_miss` and `unknown_entry_version_is_miss`.
@@ -1503,6 +1577,11 @@ and a local server.
 - `resolver_drops_non_public_addresses`: a host name that resolves only to
   non-public addresses fails to connect for a public configured URL. A name with
   mixed addresses connects only to the public ones.
+- `proxy_host_exempt_from_resolver_filter`: with a proxy given by a host name
+  that resolves to a loopback address, a public include is fetched through the
+  proxy. The same address behind any other name is still dropped.
+- `redirect_to_proxy_host_refused`: from a public configured URL, a hop to the
+  proxy's host name is refused before any request is sent to it.
 - `non_public_configured_url_stays_on_host`: a loopback configured URL is
   fetched, a same-host redirect is followed, and a redirect to another host or
   port is refused.
@@ -1712,7 +1791,14 @@ local Git repository that works as a `repo:` source, so no server is needed.
 - `include_outside_repo_not_staged_checked`.
 - `staged_check_symlinked_include`: an unstaged change to the symlink target
   inside the worktree blocks the run, an unstaged retarget of the symlink blocks
-  the run, and a symlink pointing outside the worktree only checks the link.
+  the run, and a symlink pointing outside the worktree only checks the link. The
+  retarget case runs for a symlinked file, a symlinked parent directory, and a
+  chain of two links.
+- `committed_include_under_symlinked_dir_passes`: an include below a symlinked
+  directory, with the link and the file committed, does not block the run.
+- `include_in_submodule_staged_check`: a committed include in a submodule passes,
+  also with an unrelated edit in the submodule. An edited include, an untracked
+  include, and an unstaged submodule update each block the run.
 - `untracked_local_include_blocks_run`: a local include created but never added
   fails the clean-worktree check.
 - `untracked_symlink_include_blocks_run`: an untracked symlink to a tracked
@@ -1795,11 +1881,13 @@ Additions to existing test files:
   removed from the config), `cache_gc_keeps_pinned_blob`,
   `cache_gc_keeps_repos_referenced_by_includes`,
   `cache_gc_keeps_git_include_clone`,
-  `cache_gc_removes_git_include_clone_after_removal`, `cache_gc_repo_sweep_unchanged_when_config_unparsable` (while one
-  tracked config fails to parse, the `repos/` sweep runs as today and clones
-  referenced by the other configs are kept), `cache_gc_skips_include_sweep_when_config_unparsable` (the same for
-  include entries and blobs, with the `--verbose` reason in the snapshot), and
-  a `--dry-run --verbose` output snapshot.
+  `cache_gc_removes_git_include_clone_after_removal`,
+  `cache_gc_repo_sweep_unchanged_when_config_unparsable` (while one tracked
+  config fails to parse, the `repos/` sweep runs as today and clones referenced
+  by the other configs are kept),
+  `cache_gc_skips_include_sweep_when_config_unparsable` (the same for include
+  entries and blobs, with the `--verbose` reason in the snapshot), and a
+  `--dry-run --verbose` output snapshot.
 - `tests/yaml_to_toml.rs`: `yaml_to_toml_converts_includes`, covering string
   entries, table entries with `sha256` or `private_network`, and Git include
   tables.
@@ -1836,10 +1924,13 @@ These guard existing behavior, and each maps to a risk this change introduces:
 | A remote include reaches services on the user's machine or network | `redirect_to_non_public_https_refused`, `resolver_drops_non_public_addresses`, `non_public_configured_url_stays_on_host`, and `classify_destination`. |
 | Configs using YAML anchors stop updating | `update_yaml_anchor_rev_without_includes`. |
 | An unstaged symlink change bypasses the clean-worktree check | `staged_check_symlinked_include`. |
+| The clean-worktree check rejects committed includes | `committed_include_under_symlinked_dir_passes` and `include_in_submodule_staged_check`. |
 | An untracked local include bypasses the clean-worktree check | `untracked_local_include_blocks_run` and `untracked_symlink_include_blocks_run`. |
 | DNS answers change a remote include's trust class | `private_network_requires_opt_in` and `rebinding_after_first_fetch_refused`. |
 | One project's `private_network` opt-in applies to another project | `fetch_dedup_keys_on_trust_class`. |
 | A stalled resolver blocks a commit | `outer_deadline_covers_dns`. |
+| An outage slows down every commit | `failed_refresh_delays_retry` and `retry_delay_capped_by_ttl`. |
+| Includes stop working behind a corporate proxy | `proxy_host_exempt_from_resolver_filter`. |
 | Unpinned content changes hooks silently | `upstream_change_picked_up_after_ttl` and `unpinned_change_warns`. |
 | Tokens in include URLs leak into messages | `query_string_redacted`. |
 | `validate-config` needs the store without remote includes | `validate_config_without_remote_includes_takes_no_lock`. |
@@ -1873,8 +1964,10 @@ A refactor of `crates/prek/src/cli/update/`, as described in
 any include support so the refactor can be reviewed against unchanged output.
 Output is unchanged for every config `prek update` accepts today. The one
 visible difference is that configs with `rev:` lines under other top-level
-keys, such as an `x-` key holding YAML anchors, stop failing with a count
-mismatch, because those lines no longer count as repository sites.
+keys, such as an `x-` key holding notes, stop failing with a count mismatch,
+because those lines no longer count as repository sites. This does not apply to
+YAML files with anchors or aliases, which keep the positional mapping and
+today's behavior.
 
 - Tests:
   - the unit group "`prek update` rewriting", except
@@ -1976,7 +2069,8 @@ mismatch, because those lines no longer count as repository sites.
 ### PR 5: HTTPS includes
 
 - [Remote includes](#remote-includes): fetching, the cache layout and atomic
-  writes, freshness, `--refresh`, conditional requests, `sha256` pinning, the
+  writes, freshness, `--refresh`, the retry delay, conditional requests,
+  `sha256` pinning, the
   size limit, the `RemoteInclude` source, `PREK_INCLUDE_CACHE_TTL`, cache GC
   for include entries and blobs, and the HTTPS parts of the security docs.
 - The `TestHttpServer` helper in `tests/common/mod.rs`.
