@@ -8,17 +8,26 @@ includes:
   - repo: https://github.com/org/prek-shared
     rev: v1.4.0
     path: python.yaml
-
-repos: []
 ```
 
-Included hooks run first, as if they were written in this file. The project's
-own settings, such as `exclude`, apply to them. If two files define the same
-hook, `prek` stops with an error.
+An included file is a reusable list of hooks, not another project config:
 
-This proposal covers local files and files in Git repositories. Files fetched
-over HTTPS are a separate, later proposal:
-[HTTPS includes](config-includes-https.md).
+- Its hooks run before the project's own hooks, in the order the files are listed.
+- The project's settings, such as `exclude`, apply to every included hook.
+- It cannot change project settings or include other files.
+- A hook may only be defined in one file. Duplicates are errors.
+
+!!! warning
+
+    `pre-commit` and older versions of `prek` do not know `includes`. If the config
+    also has `repos`, they print a warning and **run without the included hooks**, so
+    a CI job can pass without checking anything. See
+    [Compatibility](#compatibility).
+
+This proposal covers local files and files in Git repositories.
+[HTTPS includes](config-includes-https.md) are a separate, later proposal.
+Contributors can find more detail in the
+[implementation notes](config-includes-implementation.md).
 
 Tracking issue: [j178/prek#1238](https://github.com/j178/prek/issues/1238).
 
@@ -40,28 +49,16 @@ With a shared file, each repository replaces its copy with one entry:
 
 A Git include does not remove the per-repository bump. That is deliberate: the
 hooks a repository runs only change through a commit to that repository.
-Automatic propagation without a commit is the main reason to consider HTTPS
-includes later.
 
-## Choosing a source
+## Using includes
 
-|  | Local file | Git repository |
-| -- | -- | -- |
-| Use it for | projects in one repository | many repositories, public or private |
-| Changes when | the file is edited | `rev` is changed |
-| Works offline | always | once cloned |
-| Fixed to exact content by | the project's own history | a full commit SHA as `rev` |
-
-## Configuration
-
-`includes` is an optional top-level list in the project configuration.
+`includes` is an optional top-level list in the project config.
 
 === ".pre-commit-config.yaml"
 
     ```yaml
     includes:
       - ci/hooks/base.yaml
-      - path: ../shared/rust.yaml
       - repo: https://github.com/org/prek-shared
         rev: v1.4.0
         path: python.yaml
@@ -72,38 +69,83 @@ includes later.
     ```toml
     includes = [
       "ci/hooks/base.yaml",
-      { path = "../shared/rust.yaml" },
       { repo = "https://github.com/org/prek-shared", rev = "v1.4.0", path = "python.yaml" },
     ]
     ```
 
-| Source | Written as | Rules |
+|  | Local file | Git repository |
 | -- | -- | -- |
-| Local file | a string, or a table with `path` | The path is relative to the config file that lists it. Absolute paths and a leading `~` also work. |
-| Git repository | a table with `repo`, `rev`, and `path` | `repo` and `rev` accept the same values as for a hook repository. `path` is relative to the root of that repository and cannot leave it. |
+| Use it for | projects in one repository | many repositories, public or private |
+| Written as | a path | a table with `repo`, `rev`, and `path` |
+| Path is relative to | the config file that lists it | the root of that repository, and cannot leave it |
+| Changes when | the file is edited | `rev` is changed |
+| Works offline | always | once cloned |
 
+- `repo` and `rev` accept the same values as for a hook repository.
+- Local paths can also be absolute or start with `~`.
 - Files ending in `.toml` are read as TOML. All others are read as YAML.
-- In TOML, `[[includes]]` tables mean the same as the inline list. TOML does not
-  allow both in one file, and `[[includes]]` has no string form, so local files
-  need `path = "..."` there.
-- Unknown keys in an entry are errors, so a typo cannot change what is included.
-- A string containing `://` is an error. This keeps URLs free for a later
-  version.
+- A local file can also be written as a table, `path: ci/hooks/base.yaml`. In TOML,
+  this is the form to use in `[[includes]]` tables.
+- URLs are not supported as strings. The error suggests a Git include.
 
-`repos` stays required. A project that only uses included hooks writes
-`repos: []`.
+### Leaving out `repos`
 
-If a config has the unknown key `include`, the existing unused-key warning also
-suggests `includes`.
+A project that only uses included hooks can leave out `repos`, which is otherwise
+required. This is also the safest form, because `pre-commit` and older versions of
+`prek` then refuse to run instead of skipping the hooks.
 
-## Included files
+### Choosing a `rev`
 
-An included file looks like a normal config with fewer keys:
+- Use a release tag for normal version management. It is easy to read, and
+  `prek update` moves it to the newest release.
+- Use a full commit SHA when every machine must run exactly the same content,
+  because a tag can be moved. `prek update --freeze` writes one.
+- Avoid branches. An existing clone does not follow them, so machines can end up
+  with different content.
+
+In each case, review the diff of the shared file when `rev` changes.
+
+## Writing a shared file
+
+A shared file uses the familiar `repos` format:
+
+```yaml
+# python.yaml in https://github.com/org/prek-shared
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.0
+    hooks:
+      - id: ruff-check
+      - id: ruff-format
+```
+
+To publish it, validate the file and tag a release:
+
+```console
+$ prek validate-config --include python.yaml
+$ git tag v1.4.0
+$ git push origin main v1.4.0
+```
+
+`--include` is a new flag that checks the file in its role as an included file.
+Without it, `validate-config` accepts project settings that every consumer would
+then reject.
+
+Projects adopt a release by changing `rev`, by hand or with `prek update`. These
+changes can break a project that adopts them, so mention them in release notes:
+
+- Adding a hook, because the project may already define one with the same `id`.
+- Renaming or removing a hook, because projects may refer to it in `SKIP` or in
+  scripts.
+- Raising `minimum_prek_version`.
+- Moving or renaming the file.
+
+### Allowed keys
 
 | Key | In an included file |
 | -- | -- |
 | `repos` | Required. Same format as in a project config. |
-| `priorities` | Allowed. The names are only visible inside this file. |
+| `priorities` | Allowed. Names are resolved within the file that defines the hook. |
 | `minimum_prek_version` | Allowed, and enforced as usual. |
 | `ci`, `minimum_pre_commit_version`, `x-*` | Ignored, as in a project config. |
 | `includes` | Error. Includes cannot be nested. |
@@ -113,71 +155,80 @@ Project settings are errors because both alternatives are surprising. Ignoring
 `exclude: ^vendor/` would run the hooks on vendored code. Applying it would let
 one include change how unrelated hooks behave.
 
-Included hooks behave as if they were written in the project's config. In
-particular, `entry: ./scripts/lint.sh` in a `repo: local` hook refers to the
-**project's** `scripts/lint.sh`, not to a script next to the included file.
+### Paths
 
-A relative `repo:` path in a local include is resolved from the included file.
-In a Git include, `repo:` cannot be a filesystem path or a `file://` URL,
-because a shared file cannot know the layout of the machine that uses it.
+Paths that hooks use belong to the **project**, not to the shared file. Suppose
+`service/.pre-commit-config.yaml` includes `../shared/base.yaml`:
 
-Authors can check a shared file with a new flag:
-
-```console
-$ prek validate-config --include python.yaml
+```yaml
+# shared/base.yaml
+repos:
+  - repo: local
+    hooks:
+      - id: lint
+        name: Lint
+        language: system
+        entry: ./scripts/lint.sh  # service/scripts/lint.sh
+  - repo: ../hook-repo            # hook-repo, next to shared
+    rev: v1.0.0
+    hooks:
+      - id: format
 ```
 
-Without the flag, `validate-config` treats the file as a project config and
-accepts settings that every consumer would then reject.
+A `repo:` path is the exception: it is relative to the included file. In a Git
+include, `repo:` cannot be a filesystem path or a `file://` URL at all, because
+the shared file cannot know the layout of the machine that uses it.
 
-## How files are combined
+To share a script across repositories, publish it in a hook repository and list
+that repository in the shared file.
 
-### Order
+## How hooks are combined
 
-Hooks run in the order the includes are listed, followed by the hooks in the
-project's own `repos`.
+### Order and priorities
 
-A hook without a `priority` gets one from its position in this combined list.
-Adding a hook to an include therefore shifts the implicit priorities of all hooks
-after it. When order matters, set an explicit `priority`.
+Hooks run in the order their files are listed, followed by the project's own
+`repos`. A hook without a `priority` gets one from its position in this combined
+list.
 
-### Priorities
+**Updating an include can therefore change the order of hooks.** Adding a hook to
+a shared file moves every later position up by one. Hooks without a `priority` keep
+their relative order, but a hook with a fixed number may now run earlier than
+before, or at the same time as another hook. In a project that sets any
+`priority`, set one on every hook whose order matters.
 
-Priority names are looked up in the file that defines the hook. Two files may
-use the same name for different numbers. The resulting numbers are compared
-across the whole project, as they are today.
-
-### Settings
-
-The project's top-level settings apply to every hook, including included ones.
+Two files may use the same priority name for different numbers. The resulting
+numbers are compared across the whole project, as they are today.
 
 ### Duplicate hooks
 
-A hook `id` or `alias` may only be used in one file. This keeps
-`prek run <hook>` and `SKIP` unambiguous, and it prevents a project from running
-two versions of a hook by accident:
+Every hook `id` and `alias` must be unique across the project config and its
+includes. This keeps `prek run <hook>` and `SKIP` unambiguous, and it prevents a
+project from running two versions of a hook by accident:
 
 ```text
-error: Hook `ruff` is defined in more than one configuration file of project `.`:
+error: Hook `ruff-check` is defined in more than one configuration file of project `.`:
   - `python.yaml` in `https://github.com/org/prek-shared` at `v1.4.0`
   - `.pre-commit-config.yaml`
 hint: Remove one of the definitions, or stop including the file that contains it.
 ```
 
-- Repeating a hook within one file stays allowed, because existing configs do
-  that.
-- Different projects in a workspace may use the same hooks.
-- The check looks at every configured hook, not only the selected ones, so
-  `prek run ruff` and `prek run` report the same errors.
-- An `alias` that comes only from a hook repository's manifest is not checked.
-  Doing so would require cloning repositories that the run does not need.
+A project cannot override or leave out an included hook. If two includes define
+the same hook, one of the shared files has to change, or the project has to stop
+including one of them.
+
+Some cases are not duplicates:
+
+- The same hook repeated within one file, because existing configs do that.
+- The same hook in different projects of a workspace.
+- An `alias` that comes only from a hook repository's manifest. Checking it would
+  require cloning repositories that the run does not need.
 
 ## Commands
 
 | Command | With includes |
 | -- | -- |
 | `prek run`, `list`, `exec`, `prepare-hooks` | Included hooks are treated like the project's own. |
-| `prek install` | Does not read includes, except with the existing `--prepare-hooks` flag. Only the project config decides which Git hooks are installed. |
+| `prek install` | Does not read includes, except with the existing `--prepare-hooks` flag. |
 | `prek validate-config` | Also checks included files and duplicate hooks. Clones Git includes if needed. |
 | `prek update` | Updates the `rev` of Git includes. Does not edit included files. |
 | `prek cache gc` | Keeps everything that included hooks use. Never clones. |
@@ -222,41 +273,47 @@ the user-level configuration.
 
 | Problem | Result |
 | -- | -- |
-| An entry has an unknown key, or a string contains `://` | Error |
+| An entry has an unknown key or is a URL string | Error |
 | Local file is missing or not a regular file | Error |
 | Included file is invalid or contains a forbidden key | Error |
 | Git repository cannot be cloned | Error |
 | Git repository was cloned before and is now unreachable | Works, using the existing clone |
 | `path` does not exist at `rev` | Error |
-| The same file is included twice, or a config includes itself | Error |
+| The same file is included twice | Error |
 | Two files define the same hook | Error |
 | A local include in this repository has unstaged changes or is untracked | Error, like an unstaged project config |
 | An included hook needs a Git hook that is not installed | Warning |
+| The config has the unknown key `include` | The usual unused-key warning, which also suggests `includes` |
 
 An error stops the command before any hook runs. Only projects selected for the
 run are checked, so a broken include in one project does not block another.
 
-## Security
-
-An included file can run any command, so adding an include means trusting whoever
-controls it. This is the same trust as adding a hook repository. A tag can be
-moved to different content, and a branch changes over time. Use a full commit
-SHA, for example through `prek update --freeze`, when every machine must run
-exactly the same thing. `docs/security.md` will say this, and will recommend
-reviewing the diff of the shared file when its `rev` changes.
+The staged check does not cover local includes that are reached through a symlink
+or that live in a submodule.
 
 ## Compatibility
 
-Configs without `includes` behave exactly as before.
+Configs without `includes` behave exactly as before. `pre-commit` and older
+versions of `prek` react to `includes` as follows:
 
-`pre-commit` and older versions of `prek` do not know `includes`. They print a
-warning and carry on **without the included hooks**, so a CI job that runs
-`pre-commit` can pass without checking anything. The reference documentation will
-put this first and recommend setting `minimum_prek_version`, which makes older
-versions of `prek` fail instead. Nothing equivalent exists for `pre-commit`.
+| Project config | `pre-commit` | Older `prek` |
+| -- | -- | -- |
+| `includes` without `repos` | Fails | Fails |
+| `includes` and `repos` | Warns and **skips included hooks** | Warns and **skips included hooks** |
+| The same, with `minimum_prek_version` | Warns and **skips included hooks** | Fails and asks to upgrade |
+
+A project that needs its own hooks as well can move them into a local include and
+leave out `repos`. Otherwise, it should set `minimum_prek_version` and make sure
+that CI runs `prek`. The reference documentation will start with this.
 
 Tools that read the project config to update hook repositories will not see the
 ones declared in included files.
+
+## Security
+
+An included file can run any command, so adding an include means trusting whoever
+controls it, as with a hook repository. `docs/security.md` will cover includes and
+repeat the advice in [Choosing a `rev`](#choosing-a-rev).
 
 ## Alternatives considered
 
@@ -275,12 +332,12 @@ ones declared in included files.
 - **HTTPS includes first.** HTTPS needs a cache, expiry rules, and a policy for
   outages. Git includes reuse the existing clones and credentials.
 
-## Open questions
+## Decisions to confirm
 
-The rest of this document assumes the recommended answers.
+This document assumes the recommended answers. They are worth confirming now,
+because some of them are hard to change once people depend on them.
 
-1. **Should a project be able to leave out an included hook?** Without this, two
-   shared files that both contain `check-yaml` cannot be used together.
+1. **Should a project be able to leave out an included hook?**
    *Recommendation:* not in the first version. With local files and fixed `rev`s,
    a conflict only appears in the commit that causes it, so nobody is surprised
    later. It should exist before HTTPS includes do.
@@ -290,6 +347,9 @@ The rest of this document assumes the recommended answers.
 3. **Should project settings in an included file be errors or warnings?**
    *Recommendation:* errors. Warnings would allow including an existing full
    config, but its hooks could then behave differently without anyone noticing.
+4. **Should `repos` become optional when `includes` is present?**
+   *Recommendation:* yes. Requiring `repos: []` would make `pre-commit` pass
+   without running anything.
 
 ## Not included in this proposal
 
@@ -298,63 +358,3 @@ The rest of this document assumes the recommended answers.
 - Settings that apply only to the hooks of one include.
 - Includes in `.pre-commit-hooks.yaml`.
 - Updating included files as part of a plain `prek update`.
-
-## Implementation notes
-
-These are the parts where the obvious approach would be wrong.
-
-- **Reading Git includes.** Clones are shared with hook repositories through
-  `Store::clone_repos`, after removing duplicates. The file is read from Git
-  objects (`git ls-tree`, then `git cat-file`), not from the working tree, so a
-  committed symlink cannot point outside the repository. Store clones check out
-  `FETCH_HEAD` and have no local ref for `rev`, so the lookup uses `HEAD`.
-  `validate-config` does not use the store today and has to take the store lock
-  before it clones.
-- **`rev` lines in `prek update`.** The updater matches `rev` lines to hook
-  repositories by counting them, so a Git include makes it fail with a count
-  mismatch. It has to locate `rev` values by section instead. For YAML files with
-  anchors or merge keys, where a `rev` can live anywhere, the counting approach
-  stays in use. Such a file cannot be updated if it also has a Git include, and
-  the error says so.
-- **`--freeze` in inline TOML tables.** In a one-line `{ ... }`, the `# frozen:`
-  comment would swallow the closing brace. To keep this simple, `--freeze` leaves
-  every include written as an inline table unchanged, with a warning that suggests
-  `[[includes]]`. Without `--freeze`, inline tables are updated normally.
-- **Missing files.** `Error::warn_parse_error` ignores `NotFound` so that a
-  missing project config stays quiet. Include errors need their own type, or a
-  missing include would be ignored too.
-- **Staged check.** `git::files_not_staged` does not report untracked files, so
-  local includes also need a check that they are in the index. Includes reached
-  through a symlink or inside a submodule are not checked, because the outer
-  index has no entry for them. The reference documentation will mention this.
-- **Meta hooks.** `check-hooks-apply` and `check-useless-excludes` load configs
-  while hooks are already running. An include error there fails only that hook.
-- **Schema.** Editors need a schema for included files as well as the new
-  `includes` key in `prek.schema.json`.
-
-## Rollout
-
-The work can land in four steps that are each useful or safe on their own:
-
-1. Locate `rev` values by section in `prek update`, with no visible change.
-2. `includes` with local files, and `validate-config --include`. An entry with
-   `repo` is an error that says it is not supported yet.
-3. Git includes. `prek update` leaves their `rev` unchanged and says so.
-4. `prek update` for Git includes.
-
-## What the tests must cover
-
-Each step brings its own tests. These are the risks that matter most:
-
-- Configs without `includes` behave as before, including the output of
-  `prek update`.
-- A missing or invalid include is always reported, and no hook runs.
-- Duplicate hooks give the same error whichever hooks are selected. Repeating a
-  hook within one file still works.
-- Priority names are looked up in the file that defines the hook.
-- An edited or untracked local include is caught by the staged check.
-- A Git include cannot read outside its repository, whether through `..` or a
-  symlink. It works when `rev` is a tag, a branch, or a commit SHA.
-- `prek update` changes the right `rev`, wherever `includes` appears in the file,
-  and never edits an included file.
-- `prek cache gc` keeps every clone and environment that included hooks use.

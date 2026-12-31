@@ -8,8 +8,6 @@ includes:
   - https://example.com/org/prek/base.yaml
   - url: https://example.com/org/prek/v3/security.yaml
     sha256: 3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7
-
-repos: []
 ```
 
 It builds on local and Git includes and should come after them. The included
@@ -116,10 +114,10 @@ valid, so it is accepted, and the duplicate check then fails in those projects.
 None of them changed anything.
 
 This is why HTTPS includes should wait until a project can leave out an included
-hook, which is an open question in the
-[main proposal](config-includes.md#open-questions). The affected project can then
-fix the problem in its own config. The error should also mention that the include
-changed recently, so people know where to look.
+hook, which the
+[main proposal](config-includes.md#decisions-to-confirm) leaves for later. The
+affected project can then fix the problem in its own config. The error should
+also mention that the include changed recently, so people know where to look.
 
 ## Commands
 
