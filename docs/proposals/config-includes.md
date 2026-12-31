@@ -87,6 +87,10 @@ hooks a repository runs only change through a commit to that repository.
 - A local file can also be written as a table, `path: ci/hooks/base.yaml`. In TOML,
   this is the form to use in `[[includes]]` tables.
 - URLs are not supported as strings. The error suggests a Git include.
+- A local file in the same repository must be tracked and have no unstaged changes
+  when `prek` checks staged files, like the project config. This makes sure that a
+  commit contains the hooks that checked it. Files outside the repository or in a
+  submodule are not checked, because the commit does not contain them.
 
 ### Leaving out `repos`
 
@@ -269,6 +273,16 @@ That command already works today. It does not use the `update` settings of the
 project config, so options such as `--freeze` have to be passed again or set in
 the user-level configuration.
 
+`prek update` cannot update everything:
+
+- **Inherited `rev` in YAML.** If a config has a Git include and a hook repository
+  or Git include in it gets its `rev` through a merge key or an alias of the whole
+  entry, `prek update` stops with an error for that config. Anchors used for
+  anything else are fine.
+- **`--freeze` with inline TOML tables.** A Git include written as `{ ... }` is left
+  unchanged, and a warning says that it was not frozen. Write it as an
+  `[[includes]]` table instead.
+
 ## When something goes wrong
 
 | Problem | Result |
@@ -281,15 +295,16 @@ the user-level configuration.
 | `path` does not exist at `rev` | Error |
 | The same file is included twice | Error |
 | Two files define the same hook | Error |
-| A local include in this repository has unstaged changes or is untracked | Error, like an unstaged project config |
+| A local file in this repository is untracked or has unstaged changes | Error when checking staged files |
 | An included hook needs a Git hook that is not installed | Warning |
 | The config has the unknown key `include` | The usual unused-key warning, which also suggests `includes` |
 
 An error stops the command before any hook runs. Only projects selected for the
 run are checked, so a broken include in one project does not block another.
 
-The staged check does not cover local includes that are reached through a symlink
-or that live in a submodule.
+The exceptions are `check-hooks-apply` and `check-useless-excludes`, which read
+config files while hooks are running. If such a config belongs to a project
+outside the run and has a broken include, only that hook fails.
 
 ## Compatibility
 
