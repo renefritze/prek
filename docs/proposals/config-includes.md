@@ -333,3 +333,20 @@ The work can land in four steps that are each useful or safe on their own:
    `repo` is an error that says it is not supported yet.
 3. Git includes. `prek update` leaves their `rev` unchanged and says so.
 4. `prek update` for Git includes.
+
+## What the tests must cover
+
+Each step brings its own tests. These are the risks that matter most:
+
+- Configs without `includes` behave as before, including the output of
+  `prek update`.
+- A missing or invalid include is always reported, and no hook runs.
+- Duplicate hooks give the same error whichever hooks are selected. Repeating a
+  hook within one file still works.
+- Priority names are looked up in the file that defines the hook.
+- An edited or untracked local include is caught by the staged check.
+- A Git include cannot read outside its repository, whether through `..` or a
+  symlink. It works when `rev` is a tag, a branch, or a commit SHA.
+- `prek update` changes the right `rev`, wherever `includes` appears in the file,
+  and never edits an included file.
+- `prek cache gc` keeps every clone and environment that included hooks use.
