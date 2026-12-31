@@ -48,7 +48,6 @@ includes later.
 |  | Local file | Git repository |
 | -- | -- | -- |
 | Use it for | projects in one repository | many repositories, public or private |
-| Written as | a path, or `path` | `repo`, `rev`, and `path` |
 | Changes when | the file is edited | `rev` is changed |
 | Works offline | always | once cloned |
 | Fixed to exact content by | the project's own history | a full commit SHA as `rev` |
@@ -78,12 +77,15 @@ includes later.
     ]
     ```
 
-- A string is a local path. It means the same as a table with only `path`.
-- A local path is relative to the config file that lists it. Absolute paths and
-  a leading `~` also work.
-- `repo` and `rev` accept the same values as they do for a hook repository.
-  `path` is relative to the root of that repository and cannot leave it.
+| Source | Written as | Rules |
+| -- | -- | -- |
+| Local file | a string, or a table with `path` | The path is relative to the config file that lists it. Absolute paths and a leading `~` also work. |
+| Git repository | a table with `repo`, `rev`, and `path` | `repo` and `rev` accept the same values as for a hook repository. `path` is relative to the root of that repository and cannot leave it. |
+
 - Files ending in `.toml` are read as TOML. All others are read as YAML.
+- In TOML, `[[includes]]` tables mean the same as the inline list. TOML does not
+  allow both in one file, and `[[includes]]` has no string form, so local files
+  need `path = "..."` there.
 - Unknown keys in an entry are errors, so a typo cannot change what is included.
 - A string containing `://` is an error. This keeps URLs free for a later
   version.
@@ -175,7 +177,7 @@ hint: Remove one of the definitions, or stop including the file that contains it
 | Command | With includes |
 | -- | -- |
 | `prek run`, `list`, `exec`, `prepare-hooks` | Included hooks are treated like the project's own. |
-| `prek install` | Does not read includes, except with `--prepare-hooks`. Only the project config decides which Git hooks are installed. |
+| `prek install` | Does not read includes, except with the existing `--prepare-hooks` flag. Only the project config decides which Git hooks are installed. |
 | `prek validate-config` | Also checks included files and duplicate hooks. Clones Git includes if needed. |
 | `prek update` | Updates the `rev` of Git includes. Does not edit included files. |
 | `prek cache gc` | Keeps everything that included hooks use. Never clones. |
@@ -220,6 +222,7 @@ the user-level configuration.
 
 | Problem | Result |
 | -- | -- |
+| An entry has an unknown key, or a string contains `://` | Error |
 | Local file is missing or not a regular file | Error |
 | Included file is invalid or contains a forbidden key | Error |
 | Git repository cannot be cloned | Error |
@@ -274,6 +277,8 @@ ones declared in included files.
 
 ## Open questions
 
+The rest of this document assumes the recommended answers.
+
 1. **Should a project be able to leave out an included hook?** Without this, two
    shared files that both contain `check-yaml` cannot be used together.
    *Recommendation:* not in the first version. With local files and fixed `rev`s,
@@ -311,9 +316,10 @@ These are the parts where the obvious approach would be wrong.
   anchors or merge keys, where a `rev` can live anywhere, the counting approach
   stays in use. Such a file cannot be updated if it also has a Git include, and
   the error says so.
-- **`--freeze` in inline TOML tables.** There is no room for the `# frozen:`
-  comment inside `{ ... }`. The include is left unchanged with a warning that
-  suggests `[[includes]]`.
+- **`--freeze` in inline TOML tables.** In a one-line `{ ... }`, the `# frozen:`
+  comment would swallow the closing brace. To keep this simple, `--freeze` leaves
+  every include written as an inline table unchanged, with a warning that suggests
+  `[[includes]]`. Without `--freeze`, inline tables are updated normally.
 - **Missing files.** `Error::warn_parse_error` ignores `NotFound` so that a
   missing project config stays quiet. Include errors need their own type, or a
   missing include would be ignored too.
@@ -325,6 +331,8 @@ These are the parts where the obvious approach would be wrong.
   while hooks are already running. An include error there fails only that hook.
 - **Schema.** Editors need a schema for included files as well as the new
   `includes` key in `prek.schema.json`.
+
+## Rollout
 
 The work can land in four steps that are each useful or safe on their own:
 
