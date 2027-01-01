@@ -5,6 +5,7 @@ expression: result
 Config {
     update: None,
     priorities: {},
+    includes: [],
     repos: [
         Remote(
             RemoteRepo {

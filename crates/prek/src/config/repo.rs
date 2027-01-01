@@ -39,6 +39,16 @@ impl<'a> RemoteRepoKey<'a> {
 }
 
 impl RemoteRepo {
+    pub(super) fn without_hooks(repo: String, rev: String) -> Self {
+        Self {
+            repo,
+            resolved_source: None,
+            rev,
+            hooks: Vec::new(),
+            _unused_keys: BTreeMap::new(),
+        }
+    }
+
     /// The repository value exactly as written in the configuration.
     pub(crate) fn repo(&self) -> &str {
         &self.repo

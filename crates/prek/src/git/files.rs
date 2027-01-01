@@ -297,6 +297,21 @@ fn parse_worktree_status(output: &[u8]) -> Result<WorktreeStatus, Error> {
     Ok(status)
 }
 
+/// Return the files that are not in the index. Paths are relative to the repository root.
+pub(crate) fn untracked_files(root: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, Error> {
+    let output = git_cmd()?
+        .current_dir(root)
+        .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+        .args(files)
+        .output_sync()?;
+    let tracked = zsplit(&output.stdout)?;
+    Ok(files
+        .iter()
+        .filter(|file| !tracked.contains(file))
+        .cloned()
+        .collect())
+}
+
 /// Restore exactly these indexed files. Relative paths are interpreted from `cwd`.
 pub(crate) fn checkout_files(cwd: &Path, paths: &[PathBuf]) -> Result<(), Error> {
     use std::io::{BufWriter, Seek, Write};

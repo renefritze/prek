@@ -20,6 +20,7 @@ use crate::config::{self, Config, read_config};
 use crate::fs::{PathClean, Simplified};
 use crate::hook::HookSpec;
 use crate::hook::{self, Hook, Repo};
+use crate::include::{self, IncludedFile};
 use crate::store::{CacheBucket, Store, StoreWriteGuard};
 use crate::{git, store, warn_user};
 
@@ -30,6 +31,9 @@ pub(crate) enum Error {
 
     #[error(transparent)]
     Hook(#[from] hook::Error),
+
+    #[error(transparent)]
+    Include(#[from] include::Error),
 
     #[error(transparent)]
     Git(#[from] anyhow::Error),
@@ -108,19 +112,30 @@ impl<'a> HookInitFilters<'a> {
 /// Repository entries to initialize for one project, in configuration order.
 struct ProjectInitPlan<'a> {
     project: &'a Arc<Project>,
-    repo_configs: Vec<&'a config::Repo>,
+    /// Each entry with the included file that lists it, or `None` for the project config.
+    repo_configs: Vec<(Option<&'a IncludedFile>, &'a config::Repo)>,
 }
 
 impl<'a> ProjectInitPlan<'a> {
-    fn new(project: &'a Arc<Project>, filters: HookInitFilters<'_>) -> Self {
+    fn new(
+        project: &'a Arc<Project>,
+        includes: &'a [IncludedFile],
+        filters: HookInitFilters<'_>,
+    ) -> Self {
         let mut repo_configs = Vec::with_capacity(project.config.repos.len());
-        for repo in &project.config.repos {
-            if let config::Repo::Remote(remote) = repo
-                && !filters.keeps_remote_repo(project, remote)
-            {
-                continue;
+        let sources = includes
+            .iter()
+            .map(|file| (Some(file), &file.config))
+            .chain([(None, &project.config)]);
+        for (file, config) in sources {
+            for repo in &config.repos {
+                if let config::Repo::Remote(remote) = repo
+                    && !filters.keeps_remote_repo(project, remote)
+                {
+                    continue;
+                }
+                repo_configs.push((file, repo));
             }
-            repo_configs.push(repo);
         }
         Self {
             project,
@@ -129,7 +144,7 @@ impl<'a> ProjectInitPlan<'a> {
     }
 
     fn remote_repos(&self) -> impl Iterator<Item = &'a config::RemoteRepo> + '_ {
-        self.repo_configs.iter().filter_map(|repo| match repo {
+        self.repo_configs.iter().filter_map(|(_, repo)| match repo {
             config::Repo::Remote(remote) => Some(remote),
             _ => None,
         })
@@ -141,14 +156,15 @@ impl<'a> ProjectInitPlan<'a> {
         mut on_hook: impl FnMut(Hook),
     ) -> Result<(), Error> {
         let mut idx = 0;
-        let mut build = |repo: &Arc<Repo>, spec: HookSpec| {
-            let hook = Hook::from_spec(Arc::clone(self.project), Arc::clone(repo), spec, idx)?;
+        let mut build = |repo: &Arc<Repo>, spec: HookSpec, file: Option<&IncludedFile>| {
+            let hook =
+                Hook::from_spec(Arc::clone(self.project), Arc::clone(repo), spec, file, idx)?;
             on_hook(hook);
             idx += 1;
             Ok::<_, Error>(())
         };
 
-        for &config in &self.repo_configs {
+        for &(file, config) in &self.repo_configs {
             match config {
                 config::Repo::Remote(config) => {
                     let Some(repo) = remotes.get(&config.key()) else {
@@ -162,25 +178,25 @@ impl<'a> ProjectInitPlan<'a> {
                                 repo: repo.to_string(),
                             });
                         };
-                        build(repo, spec)?;
+                        build(repo, spec, file)?;
                     }
                 }
                 config::Repo::Local(config) => {
                     let repo = Arc::new(Repo::Local);
                     for hook in &config.hooks {
-                        build(&repo, hook.clone().into())?;
+                        build(&repo, hook.clone().into(), file)?;
                     }
                 }
                 config::Repo::Meta(config) => {
                     let repo = Arc::new(Repo::Meta);
                     for hook in &config.hooks {
-                        build(&repo, hook.clone().into())?;
+                        build(&repo, hook.clone().into(), file)?;
                     }
                 }
                 config::Repo::Builtin(config) => {
                     let repo = Arc::new(Repo::Builtin);
                     for hook in &config.hooks {
-                        build(&repo, hook.clone().into())?;
+                        build(&repo, hook.clone().into(), file)?;
                     }
                 }
             }
@@ -211,9 +227,24 @@ async fn init_project_hooks(
     filters: HookInitFilters<'_>,
     reporter: Option<&dyn HookInitReporter>,
 ) -> Result<Vec<Hook>, Error> {
+    // Included files name further repositories, so they are cloned and read first.
+    let git_includes = projects
+        .iter()
+        .flat_map(|project| project.config.git_includes())
+        .map(|include| &include.remote);
+    let checkouts = store
+        .clone_repos(git_includes, reporter)
+        .await
+        .map_err(include::Error::from)?;
+    let mut includes = Vec::with_capacity(projects.len());
+    for project in projects {
+        includes.push(include::read_all(project, &checkouts)?);
+    }
+
     let plans: Vec<_> = projects
         .iter()
-        .map(|project| ProjectInitPlan::new(project, filters))
+        .zip(&includes)
+        .map(|(project, includes)| ProjectInitPlan::new(project, includes, filters))
         .collect();
     let requested = plans.iter().flat_map(ProjectInitPlan::remote_repos);
     let checkouts = store.clone_repos(requested, reporter).await?;
@@ -275,6 +306,19 @@ impl Hash for Project {
     }
 }
 
+/// The included files of a project that could be read.
+pub(crate) struct LoadedIncludes {
+    pub(crate) files: Vec<IncludedFile>,
+    /// The number of Git repositories that were skipped because they are not cached.
+    pub(crate) uncached: usize,
+}
+
+/// The number of uncached repositories that validation skipped.
+pub(crate) struct SkippedRepos {
+    pub(crate) includes: usize,
+    pub(crate) hooks: usize,
+}
+
 impl Project {
     /// Initialize a new project from the configuration file with an optional root path.
     /// If root is not given, it will be the parent directory of the configuration file.
@@ -289,20 +333,34 @@ impl Project {
 
         let config_path = std::path::absolute(config_path).map_err(config::Error::from)?;
         let config = read_config(&config_path)?;
+        Ok(Self::new(config_path, config, root))
+    }
 
+    /// Treat an included file as a project of its own, so that it can be validated without
+    /// a project that includes it.
+    pub(crate) fn from_included_file(path: &Path) -> Result<Self, Error> {
+        let path = std::path::absolute(path).map_err(config::Error::from)?;
+        let file = IncludedFile::read_local(&path)?;
+        for warning in file.config.warnings(&file.name) {
+            warn_user!("{warning}");
+        }
+        Ok(Self::new(path, file.config, None))
+    }
+
+    fn new(config_path: PathBuf, config: Config, root: Option<PathBuf>) -> Self {
         let config_dir = config_path
             .parent()
             .expect("config file must have a parent");
 
         let root = root.unwrap_or_else(|| config_dir.to_path_buf());
 
-        Ok(Self {
+        Self {
             root,
             config,
             config_path,
             idx: 0,
             relative_path: PathBuf::new(),
-        })
+        }
     }
 
     pub(crate) fn find_config(path: &Path) -> Option<PathBuf> {
@@ -469,19 +527,38 @@ impl Project {
         init_project_hooks(&[Arc::new(self)], store, HookInitFilters::none(), None).await
     }
 
-    /// Check the effective hook configurations and return the number of uncached revisions skipped.
+    /// Read the included files. This takes the store's write lock if it has to clone, so a
+    /// caller that holds a [`StoreWriteGuard`] must not use it.
+    pub(crate) async fn load_includes(
+        &self,
+        store: &Store,
+        clone_missing: bool,
+    ) -> Result<LoadedIncludes, include::Error> {
+        let git_includes = self.config.git_includes().map(|include| &include.remote);
+        let checkouts = store.resolve_repos(git_includes, clone_missing).await?;
+        Ok(LoadedIncludes {
+            files: include::read_all(self, &checkouts.cached)?,
+            uncached: checkouts.missing.len(),
+        })
+    }
+
+    /// Check the effective hook configurations and count the uncached revisions skipped.
     pub(crate) async fn validate_hooks(
         self,
         store: &Store,
         clone_missing: bool,
-    ) -> Result<usize, Error> {
+    ) -> Result<SkippedRepos, Error> {
+        let includes = self.load_includes(store, clone_missing).await?;
         let project = Arc::new(self);
-        let plan = ProjectInitPlan::new(&project, HookInitFilters::none());
+        let plan = ProjectInitPlan::new(&project, &includes.files, HookInitFilters::none());
         let checkouts = store
             .resolve_repos(plan.remote_repos(), clone_missing)
             .await?;
         resolve_project_hooks([plan], checkouts.cached, drop)?;
-        Ok(checkouts.missing.len())
+        Ok(SkippedRepos {
+            includes: includes.uncached,
+            hooks: checkouts.missing.len(),
+        })
     }
 }
 
@@ -918,10 +995,17 @@ impl Workspace {
             .config_files()
             .map(Path::clean)
             .collect::<FxHashSet<_>>();
-        let unstaged_configs = unstaged
+        let mut unstaged_configs = unstaged
             .iter()
             .filter(|path| config_files.contains(*path))
+            .cloned()
             .collect::<Vec<_>>();
+        for path in self.unstaged_includes(unstaged)? {
+            if !unstaged_configs.contains(&path) {
+                unstaged_configs.push(path);
+            }
+        }
+
         match unstaged_configs.as_slice() {
             [] => Ok(()),
             [filename] => anyhow::bail!(
@@ -937,5 +1021,31 @@ impl Workspace {
                     .join("\n")
             ),
         }
+    }
+
+    /// Included files in this repository that are untracked or have unstaged changes.
+    /// Otherwise, a commit could be checked by hooks that it does not contain.
+    fn unstaged_includes(&self, unstaged: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let root = git::root()?;
+        let mut tracked_paths = Vec::new();
+        for project in &self.projects {
+            for include in project.config.local_includes(project.config_dir()) {
+                for path in include::committed_paths(root, &include) {
+                    if !tracked_paths.contains(&path) {
+                        tracked_paths.push(path);
+                    }
+                }
+            }
+        }
+        if tracked_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let untracked = git::untracked_files(root, &tracked_paths)?;
+        Ok(tracked_paths
+            .into_iter()
+            .filter(|path| untracked.contains(path) || unstaged.contains(&root.join(path)))
+            .map(|path| root.join(path))
+            .collect())
     }
 }

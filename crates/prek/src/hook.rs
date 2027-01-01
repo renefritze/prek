@@ -23,6 +23,7 @@ use crate::config::{
 };
 use crate::hook_entry::{ExpandContext, HookEntry};
 use crate::hooks::{self, BuiltinHooks, FileReadCache, HookOutput, MetaHooks};
+use crate::include::IncludedFile;
 use crate::languages::version::LanguageRequest;
 use crate::languages::{ShellSupport, extract_metadata};
 use crate::store::{Store, StoreWriteGuard};
@@ -404,6 +405,19 @@ impl<'a> RepoUrl<'a> {
     }
 }
 
+/// Whether Git reads this source from the local machine, as in `../hooks` or `file:///srv/hooks`.
+pub(crate) fn is_filesystem_source(source: &str) -> bool {
+    if let Some((scheme, _)) = source.split_once("://") {
+        return scheme.eq_ignore_ascii_case("file");
+    }
+    // Git reads `host:path` as an SSH address unless a slash comes before the colon.
+    // A single letter before the colon is a Windows drive.
+    match source.split_once(':') {
+        Some((host, _)) => host.len() == 1 || host.contains(['/', '\\']),
+        None => true,
+    }
+}
+
 fn hook_error(hook: &str, error: impl Into<anyhow::Error>) -> Error {
     Error::Hook {
         hook: hook.to_string(),
@@ -488,7 +502,10 @@ pub(crate) struct Hook {
     project: Arc<Project>,
     repo: Arc<Repo>,
 
-    /// The index of the hook defined in the configuration file.
+    /// The quoted name of the included file that lists this hook, or `None` for the project
+    /// config.
+    pub(crate) included_from: Option<String>,
+    /// The position of the hook among all hooks of the project. Included hooks come first.
     pub idx: usize,
     pub id: String,
     pub name: String,
@@ -533,12 +550,20 @@ impl Display for Hook {
 
 impl Hook {
     /// Resolve a merged hook specification into an executable hook.
+    ///
+    /// `included_from` is the included file that lists the hook. Priority names and
+    /// `{config_dir}` belong to that file, while defaults still come from the project.
     pub(crate) fn from_spec(
         project: Arc<Project>,
         repo: Arc<Repo>,
         hook_spec: HookSpec,
+        included_from: Option<&IncludedFile>,
         idx: usize,
     ) -> Result<Self, Error> {
+        let (priorities, config_dir) = match included_from {
+            Some(file) => (&file.config.priorities, file.dir.as_path()),
+            None => (&project.config().priorities, project.config_dir()),
+        };
         let hook_spec = hook_spec.with_project_defaults(project.config());
         hook_spec
             .validate(&repo)
@@ -560,7 +585,7 @@ impl Hook {
         } = hook_spec;
 
         let priority = match priority {
-            Some(priority) => Some(priority.resolve(&project.config().priorities, &id)?),
+            Some(priority) => Some(priority.resolve(priorities, &id)?),
             None => None,
         };
         let groups = groups
@@ -597,7 +622,7 @@ impl Hook {
             .map_err(|error| hook_error(&id, error))?;
         let ctx = ExpandContext {
             hook_repo: repo.path().unwrap_or(project.path()),
-            config_dir: project.config_dir(),
+            config_dir,
         };
         let args = ctx.expand_args(args.unwrap_or_default());
         let entry = match (shell, implementation) {
@@ -619,6 +644,7 @@ impl Hook {
         Ok(Self {
             project,
             repo,
+            included_from: included_from.map(|file| file.name.clone()),
             idx,
             id,
             name,
@@ -1113,7 +1139,7 @@ mod tests {
         };
 
         let hook_spec = HookSpec::from_remote(manifest_hook, &hook_override);
-        let hook = Hook::from_spec(project.clone(), repo, hook_spec, 7)?;
+        let hook = Hook::from_spec(project.clone(), repo, hook_spec, None, 7)?;
 
         insta::assert_debug_snapshot!(hook, @r#"
         Hook {
@@ -1123,6 +1149,7 @@ mod tests {
                 config: Config {
                     update: None,
                     priorities: {},
+                    includes: [],
                     repos: [],
                     default_install_hook_types: None,
                     default_language_version: Some(
@@ -1157,6 +1184,7 @@ mod tests {
                 ..
             },
             repo: Local,
+            included_from: None,
             idx: 7,
             id: "test-hook",
             name: "override-name",
@@ -1252,7 +1280,7 @@ mod tests {
             },
         };
 
-        let hook = Hook::from_spec(project, repo, hook_spec, 0)?;
+        let hook = Hook::from_spec(project, repo, hook_spec, None, 0)?;
 
         assert_eq!(hook.stages, Stages::from([Stage::Manual]));
         Ok(())
@@ -1342,7 +1370,7 @@ mod tests {
             options: HookOptions::default(),
         };
 
-        let hook = Hook::from_spec(project, repo, hook_spec, 0)?;
+        let hook = Hook::from_spec(project, repo, hook_spec, None, 0)?;
 
         assert_eq!(hook.stages, Stages::from([]));
         Ok(())
@@ -1373,7 +1401,7 @@ mod tests {
             options: HookOptions::default(),
         };
 
-        let hook = Hook::from_spec(project, repo, hook_spec, 0)?;
+        let hook = Hook::from_spec(project, repo, hook_spec, None, 0)?;
 
         assert_eq!(hook.stages, Stages::ALL);
         Ok(())
@@ -1407,7 +1435,7 @@ mod tests {
             },
         };
 
-        let hook = Hook::from_spec(project, repo, hook_spec, 0)?;
+        let hook = Hook::from_spec(project, repo, hook_spec, None, 0)?;
 
         assert_eq!(hook.stages, Stages::ALL);
         Ok(())
@@ -1446,7 +1474,7 @@ mod tests {
             },
         };
 
-        let hook = Hook::from_spec(project, repo, hook_spec, 0)?;
+        let hook = Hook::from_spec(project, repo, hook_spec, None, 0)?;
         let requirement = hook
             .environment_requirement()
             .expect("Python hook installs an environment");
@@ -1604,7 +1632,7 @@ mod tests {
             },
         };
 
-        let mut hook = Hook::from_spec(project, repo, hook_spec, 0)?;
+        let mut hook = Hook::from_spec(project, repo, hook_spec, None, 0)?;
         hook.load_metadata().await;
         Ok(hook)
     }

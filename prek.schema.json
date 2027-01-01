@@ -20,7 +20,15 @@
         }
       }
     },
+    "includes": {
+      "description": "Files with more hooks, which run before the hooks in `repos`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Include"
+      }
+    },
     "repos": {
+      "description": "Hook repositories. Required unless `includes` lists at least one file.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/Repo"
@@ -158,11 +166,25 @@
       "type": "boolean"
     }
   },
-  "required": [
-    "repos"
-  ],
   "additionalProperties": true,
   "x-tombi-toml-version": "v1.1.0",
+  "anyOf": [
+    {
+      "required": [
+        "repos"
+      ]
+    },
+    {
+      "properties": {
+        "includes": {
+          "minItems": 1
+        }
+      },
+      "required": [
+        "includes"
+      ]
+    }
+  ],
   "definitions": {
     "UpdateOptions": {
       "description": "Controls how `prek update` selects eligible releases.",
@@ -215,6 +237,58 @@
           "$ref": "#/definitions/StringOrList"
         }
       }
+    },
+    "Include": {
+      "description": "A file with more hooks, either local or in a Git repository.",
+      "oneOf": [
+        {
+          "description": "A local path, relative to this configuration file.",
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "A local path, relative to this configuration file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "description": "The Git repository that contains the file.",
+              "type": "string",
+              "not": {
+                "enum": [
+                  "local",
+                  "meta",
+                  "builtin"
+                ]
+              }
+            },
+            "rev": {
+              "description": "The revision to read the file from.",
+              "type": "string"
+            },
+            "path": {
+              "description": "The path of the file, relative to the root of the repository.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "rev",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "Repo": {
       "description": "A repository of hooks, which can be remote, local, meta, or builtin.",

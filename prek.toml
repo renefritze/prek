@@ -51,7 +51,7 @@ rev = "5cd68003238a7d47422b94d96a5fa492667cc92c"  # frozen: 0.40.0
 hooks = [
   {
     id = "check-metaschema",
-    files = { glob = ["prek.schema.json", "prek-hooks.schema.json"] },
+    files = { glob = ["prek.schema.json", "prek-hooks.schema.json", "prek-include.schema.json"] },
   },
   { id = "check-github-workflows" },
   {

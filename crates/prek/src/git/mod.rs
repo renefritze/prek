@@ -21,8 +21,8 @@ use crate::process::{self, Cmd};
 pub(crate) use files::{
     FileEntry, FileMode, WorktreeStatus, changed_files, checkout_files, conflicted_files,
     diff_worktree, is_in_merge_conflict, lfs_files, list_submodules, ls_files, raw_diff_records,
-    stage_patch, staged_added_files, staged_diff, staged_files, worktree_patch, worktree_status,
-    worktree_status_sync, write_tree,
+    stage_patch, staged_added_files, staged_diff, staged_files, untracked_files, worktree_patch,
+    worktree_status, worktree_status_sync, write_tree,
 };
 pub(crate) use remote::{TempRepo, TerminalPrompt, clone_repo, is_auth_error};
 

@@ -121,6 +121,13 @@ fn json_to_toml(value: &serde_json::Value) -> Result<String> {
             doc["repos"] = repos_to_array_of_tables(repos)?.into();
             continue;
         }
+        if key == "includes"
+            && let Some(includes) = value.as_array()
+            && includes.iter().any(serde_json::Value::is_object)
+        {
+            doc["includes"] = includes_to_array_of_tables(includes)?.into();
+            continue;
+        }
         doc[key] = json_to_toml_value(value).into();
     }
 
@@ -215,6 +222,26 @@ fn format_inline_table_multiline(table: &mut InlineTable, base_indent: &str, clo
             format_inline_table_multiline(inner, &nested_base, &nested_closing);
         }
     }
+}
+
+/// `prek update --freeze` can only add a comment to a `rev` on its own line, so write Git
+/// includes as tables. TOML cannot mix them with strings, so local files become tables too.
+fn includes_to_array_of_tables(values: &[serde_json::Value]) -> Result<ArrayOfTables> {
+    let mut array = ArrayOfTables::new();
+    for value in values {
+        let mut table = Table::new();
+        match value {
+            serde_json::Value::String(path) => table["path"] = toml_edit::value(path),
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    table[key] = json_to_toml_value(value).into();
+                }
+            }
+            _ => anyhow::bail!("Each include must be a path or a mapping"),
+        }
+        array.push(table);
+    }
+    Ok(array)
 }
 
 fn repos_to_array_of_tables(values: &[serde_json::Value]) -> Result<ArrayOfTables> {

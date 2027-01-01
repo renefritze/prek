@@ -18,8 +18,9 @@ use crate::cli::update::display::{apply_repo_updates, warn_pin_issues};
 use crate::cli::update::source::{collect_repo_sources, evaluate_repo_source};
 use crate::cli::{ExitStatus, RepoTagPattern};
 use crate::concurrency::INTERNAL_CONCURRENCY;
-use crate::config::{GlobPatterns, Repo};
+use crate::config::GlobPatterns;
 use crate::fs::{CWD, Simplified};
+use crate::include::IncludedFile;
 use crate::printer::Printer;
 use crate::settings::{CliTagFilterOptions, FilesystemOptions, TagFilterOptions};
 use crate::store::Store;
@@ -40,13 +41,14 @@ struct Revision {
     frozen: Option<String>,
 }
 
-/// One occurrence of a remote repo in a project config file.
+/// One occurrence of a remote repo in a project config file, in `includes` or `repos`.
 struct RepoUsage<'a> {
     /// The project whose config contains this repo entry.
     project: &'a Project,
     /// The number of remote repos in that project config.
     remote_count: usize,
-    /// The position of this remote repo among the project's remote repos.
+    /// The position of this remote repo among the project's Git includes and then its
+    /// remote repos.
     remote_index: usize,
     /// The 1-based line number of this repo entry's `rev` setting.
     rev_line_number: usize,
@@ -56,7 +58,16 @@ struct RepoUsage<'a> {
     current_frozen_site: Option<FrozenCommentSite>,
 }
 
-/// One distinct `repo + rev + hook set + update settings` target that should be evaluated.
+/// What must still exist in a repository after updating to a new revision.
+#[derive(Eq, Hash, PartialEq)]
+enum RequiredContent<'a> {
+    /// The sorted IDs of the configured hooks.
+    Hooks(Vec<&'a str>),
+    /// The path of a valid included file.
+    IncludedFile(&'a Path),
+}
+
+/// One distinct `repo + rev + required content + update settings` target to evaluate.
 struct RepoTarget<'a> {
     /// The repository value exactly as written in the configuration.
     repo: &'a str,
@@ -68,8 +79,8 @@ struct RepoTarget<'a> {
     freeze: bool,
     /// Tag filters to apply when selecting an update for this target.
     tag_filters: TagFilters,
-    /// The sorted hook ids that must still exist after updating this target.
-    required_hook_ids: Vec<&'a str>,
+    /// The hooks or the included file that the configuration uses from this repo.
+    required_content: RequiredContent<'a>,
     /// Every config usage that shares this exact target configuration.
     usages: Vec<RepoUsage<'a>>,
 }
@@ -234,9 +245,43 @@ fn group_repo_tag_patterns(values: Vec<RepoTagPattern>) -> BTreeMap<String, Vec<
 }
 
 fn project_has_repo(project: &Project, repo: &str) -> bool {
-    project.config().repos.iter().any(
-        |configured_repo| matches!(configured_repo, Repo::Remote(remote) if remote.repo() == repo),
-    )
+    let config = project.config();
+    config
+        .git_includes()
+        .map(|include| &include.remote)
+        .chain(config.remote_repos())
+        .any(|remote| remote.repo() == repo)
+}
+
+/// Local includes can be shared with other projects, so their hook repositories are not
+/// updated along with this workspace.
+fn warn_local_include_repos(workspace: &Workspace) -> Result<()> {
+    let mut seen = FxHashSet::default();
+    for project in workspace.projects() {
+        for path in project.config().local_includes(project.config_dir()) {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let file = IncludedFile::read_local(&path)?;
+            let count = file.config.remote_repos().count();
+            if count == 0 {
+                continue;
+            }
+            let (noun, pronoun) = if count == 1 {
+                ("repository that was", "it")
+            } else {
+                ("repositories that were", "them")
+            };
+            let argument = path.user_display().to_string();
+            let argument = shlex::try_quote(&argument)?;
+            warn_user!(
+                "{} declares {count} remote {noun} not updated\n{} Run `prek update --config {argument}` to update {pronoun}.",
+                file.name,
+                "hint:".yellow().bold(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn warn_missing_tag_filter_repos(
@@ -460,6 +505,9 @@ pub(crate) async fn update(
     }
     warn_missing_tag_filter_repos(&configured_repos, &cli_tag_filters);
     warn_missing_project_repos(&workspace);
+    if filter_repos.is_empty() {
+        warn_local_include_repos(&workspace)?;
+    }
 
     for repo_source in &mut repo_sources {
         repo_source.targets.retain(|target| {

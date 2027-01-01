@@ -611,6 +611,8 @@ prek validate-config [OPTIONS] [CONFIG]...
 </ul></dd><dt id="prek-validate-config--config"><a href="#prek-validate-config--config"><code>--config</code></a>, <code>-c</code> <i>config</i></dt><dd><p>Path to alternate config file</p>
 </dd><dt id="prek-validate-config--full"><a href="#prek-validate-config--full"><code>--full</code></a></dt><dd><p>Validate all configured hooks, cloning any missing repository revisions</p>
 </dd><dt id="prek-validate-config--help"><a href="#prek-validate-config--help"><code>--help</code></a>, <code>-h</code></dt><dd><p>Display the concise help for this command</p>
+</dd><dt id="prek-validate-config--include"><a href="#prek-validate-config--include"><code>--include</code></a></dt><dd><p>Validate the files as shared files that projects list in <code>includes</code>.</p>
+<p>Project settings such as <code>exclude</code> are errors in these files.</p>
 </dd><dt id="prek-validate-config--log-file"><a href="#prek-validate-config--log-file"><code>--log-file</code></a> <i>log-file</i></dt><dd><p>Write trace logs to the specified file. If not specified, trace logs will be written to <code>$PREK_HOME/prek.log</code></p>
 </dd><dt id="prek-validate-config--no-progress"><a href="#prek-validate-config--no-progress"><code>--no-progress</code></a></dt><dd><p>Hide all progress outputs.</p>
 <p>For example, spinners or progress bars.</p>

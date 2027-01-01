@@ -1,4 +1,5 @@
 mod hook;
+mod include;
 mod pattern;
 mod priority;
 mod project_toml;
@@ -7,12 +8,13 @@ mod update;
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use itertools::Itertools;
 use owo_colors::OwoColorize;
 use rustc_hash::FxHashMap;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer};
 
 pub(crate) use hook::Language;
@@ -20,8 +22,10 @@ pub(crate) use hook::{
     BuiltinHook, HookOptions, HookType, LanguageVersion, LocalHook, Manifest, ManifestHook,
     MetaHook, PassFilenames, RemoteHook, Shell, Stage, Stages, ToolchainPreference,
 };
+pub(crate) use include::{GitInclude, Include};
 pub(crate) use pattern::{FilePattern, GlobPatterns};
 pub(crate) use priority::{Priority, PriorityAlias, validate_group_name};
+use project_toml::is_language_manifest;
 pub(crate) use project_toml::{has_project_config, parse_project_toml, read_config_for_hash};
 #[cfg(feature = "schemars")]
 pub(crate) use repo::{BuiltinRepo, LocalRepo, MetaRepo};
@@ -30,8 +34,9 @@ pub(crate) use update::{StringOrList, UpdateOptions};
 
 use crate::fs::Simplified;
 use crate::git;
+use crate::hook::is_filesystem_source;
 use crate::install_source::InstallSource;
-use crate::settings::{push_unused_paths, warn_unused_paths};
+use crate::settings::{push_unused_paths, unused_paths_warning};
 use crate::version;
 use crate::warn_user;
 use crate::warn_user_once;
@@ -55,6 +60,10 @@ pub(crate) enum HideStatus {
     schemars(description = "The configuration file for prek, a git hook manager written in Rust."),
     schemars(extend("$id" = "https://www.schemastore.org/prek.json")),
     schemars(extend("x-tombi-toml-version" = "v1.1.0")),
+    schemars(extend("anyOf" = [
+        { "required": ["repos"] },
+        { "required": ["includes"], "properties": { "includes": { "minItems": 1 } } },
+    ])),
 )]
 pub(crate) struct Config {
     /// Default settings for `prek update` in this project.
@@ -62,6 +71,11 @@ pub(crate) struct Config {
     /// Configuration-local aliases for numeric hook priorities.
     #[serde(default)]
     pub priorities: BTreeMap<PriorityAlias, u32>,
+    /// Files with more hooks, which run before the hooks in `repos`.
+    #[serde(default)]
+    pub includes: Vec<Include>,
+    /// Hook repositories. Required unless `includes` lists at least one file.
+    #[serde(default)]
     pub repos: Vec<Repo>,
     /// A list of `--hook-types` which will be used by default when running `prek install`.
     /// Default is `[pre-commit]`.
@@ -116,32 +130,130 @@ impl Config {
         let config_dir = config_path
             .parent()
             .expect("config file must have a parent");
-        for repo in &mut self.repos {
-            let Repo::Remote(remote) = repo else {
-                continue;
-            };
-
-            let configured_repo = remote.repo();
-            let repo_path = Path::new(configured_repo);
-            if configured_repo.starts_with("http://")
-                || configured_repo.starts_with("https://")
-                || !repo_path.is_relative()
-            {
-                continue;
+        for include in &mut self.includes {
+            if let Include::Git(include) = include {
+                resolve_relative_source(&mut include.remote, config_dir)?;
             }
-
-            let resolved = config_dir.join(repo_path);
-            if resolved.is_dir() {
-                remote.set_resolved_source(
-                    dunce::canonicalize(resolved)?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+        }
+        for repo in &mut self.repos {
+            if let Repo::Remote(remote) = repo {
+                resolve_relative_source(remote, config_dir)?;
             }
         }
 
         Ok(())
     }
+
+    /// The `repos` entries that are fetched with Git.
+    pub(crate) fn remote_repos(&self) -> impl Iterator<Item = &RemoteRepo> + Clone {
+        self.repos.iter().filter_map(|repo| match repo {
+            Repo::Remote(remote) => Some(remote),
+            Repo::Local(_) | Repo::Meta(_) | Repo::Builtin(_) => None,
+        })
+    }
+
+    pub(crate) fn git_includes(&self) -> impl Iterator<Item = &GitInclude> + Clone {
+        self.includes.iter().filter_map(|include| match include {
+            Include::Git(include) => Some(include),
+            Include::Local(_) => None,
+        })
+    }
+
+    /// The resolved paths of included local files, whether or not they exist.
+    pub(crate) fn local_includes(&self, config_dir: &Path) -> impl Iterator<Item = PathBuf> {
+        self.includes.iter().filter_map(|include| match include {
+            Include::Local(include) => Some(include.resolve(config_dir)),
+            Include::Git(_) => None,
+        })
+    }
+
+    /// An included file only contributes hooks. Ignoring a project setting in it would run
+    /// those hooks on unexpected files, and applying it would change unrelated hooks.
+    fn reject_project_settings(&self) -> Result<(), Error> {
+        // Listing every field makes the compiler ask about a newly added setting.
+        let Self {
+            update,
+            priorities: _,
+            includes,
+            repos: _,
+            default_install_hook_types,
+            default_language_version,
+            default_stages,
+            default_env,
+            files,
+            exclude,
+            fail_fast,
+            hide_status,
+            _minimum_prek_version: (),
+            orphan,
+            _unused_keys: _,
+        } = self;
+
+        if !includes.is_empty() {
+            return Err(Error::NestedIncludes);
+        }
+        let settings = [
+            ("update", update.is_some()),
+            (
+                "default_install_hook_types",
+                default_install_hook_types.is_some(),
+            ),
+            (
+                "default_language_version",
+                default_language_version.is_some(),
+            ),
+            ("default_stages", default_stages.is_some()),
+            ("default_env", default_env.is_some()),
+            ("files", files.is_some()),
+            ("exclude", exclude.is_some()),
+            ("fail_fast", fail_fast.is_some()),
+            ("hide_status", hide_status.is_some()),
+            ("orphan", orphan.is_some()),
+        ];
+        for (key, is_set) in settings {
+            if is_set {
+                return Err(Error::IncludedProjectSetting(key));
+            }
+        }
+        Ok(())
+    }
+
+    /// Describe keys that have no effect and revisions that can change their content.
+    /// `file` is the quoted name of the file that contains this configuration.
+    pub(crate) fn warnings(&self, file: &str) -> impl Iterator<Item = String> {
+        let hint = if self._unused_keys.contains_key("include") {
+            Some("Use `includes` to add hooks from other files")
+        } else {
+            None
+        };
+        [
+            unused_paths_warning(file, &collect_unused_paths(self), hint),
+            mutable_revs_warning(self),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn resolve_relative_source(remote: &mut RemoteRepo, config_dir: &Path) -> Result<(), Error> {
+    let configured_repo = remote.repo();
+    let repo_path = Path::new(configured_repo);
+    if configured_repo.starts_with("http://")
+        || configured_repo.starts_with("https://")
+        || !repo_path.is_relative()
+    {
+        return Ok(());
+    }
+
+    let resolved = config_dir.join(repo_path);
+    if resolved.is_dir() {
+        remote.set_resolved_source(
+            dunce::canonicalize(resolved)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +272,22 @@ pub(crate) enum Error {
 
     #[error("Priority alias `{alias}` referenced by hook `{hook}` is not declared in `priorities`")]
     UnknownPriorityAlias { hook: String, alias: PriorityAlias },
+
+    #[error("`includes` is not allowed in an included file, because includes cannot be nested")]
+    NestedIncludes,
+
+    #[error(
+        "`{0}` is a project setting and is not allowed in an included file. Set it in the project configuration instead"
+    )]
+    IncludedProjectSetting(&'static str),
+
+    #[error("`{0}` cannot be included, because its settings configure its own project")]
+    IncludedManifest(String),
+
+    #[error(
+        "`repo: {0}` is a filesystem path. A file in a Git repository can only use hook repositories that are available on every machine"
+    )]
+    IncludedFilesystemRepo(String),
 }
 
 impl Error {
@@ -225,21 +353,41 @@ fn collect_unused_paths(config: &Config) -> Vec<String> {
     paths
 }
 
+/// Parse the settings in `content`. `path` selects the format and appears in errors.
+fn deserialize_config<T: DeserializeOwned>(path: &Path, content: &str) -> Result<T, Error> {
+    match path.extension() {
+        Some(ext) if ext.eq_ignore_ascii_case("toml") => {
+            let section = parse_project_toml(path, content)?;
+            T::deserialize(toml::de::ValueDeserializer::from(section)).map_err(|mut e| {
+                e.set_input(Some(content));
+                Error::Toml(path.user_display().to_string(), Box::new(e))
+            })
+        }
+        _ => serde_saphyr::from_str(content)
+            .map_err(|e| Error::Yaml(path.user_display().to_string(), Box::new(e))),
+    }
+}
+
+/// `Config::repos` is optional because of `includes`. Without them, parse again with a
+/// required field, which reports a missing `repos` at the right place in the file.
+fn require_repos(path: &Path, content: &str, config: &Config) -> Result<(), Error> {
+    #[derive(Deserialize)]
+    struct RequiredRepos {
+        #[serde(rename = "repos")]
+        _repos: IgnoredAny,
+    }
+
+    if config.repos.is_empty() && config.includes.is_empty() {
+        deserialize_config::<RequiredRepos>(path, content)?;
+    }
+    Ok(())
+}
+
 /// Read the configuration file from the given path.
 pub(crate) fn load_config(path: &Path) -> Result<Config, Error> {
     let content = fs_err::read_to_string(path)?;
-
-    let mut config: Config = match path.extension() {
-        Some(ext) if ext.eq_ignore_ascii_case("toml") => {
-            let section = parse_project_toml(path, &content)?;
-            Config::deserialize(toml::de::ValueDeserializer::from(section)).map_err(|mut e| {
-                e.set_input(Some(&content));
-                Error::Toml(path.user_display().to_string(), Box::new(e))
-            })?
-        }
-        _ => serde_saphyr::from_str(&content)
-            .map_err(|e| Error::Yaml(path.user_display().to_string(), Box::new(e)))?,
-    };
+    let mut config: Config = deserialize_config(path, &content)?;
+    require_repos(path, &content, &config)?;
     config.validate_priorities()?;
     config.resolve_relative_repo_sources(path)?;
 
@@ -249,41 +397,69 @@ pub(crate) fn load_config(path: &Path) -> Result<Config, Error> {
 /// Read the configuration file from the given path, and warn about certain issues.
 pub(crate) fn read_config(path: &Path) -> Result<Config, Error> {
     let config = load_config(path)?;
-
-    let unused_paths = collect_unused_paths(&config);
-    warn_unused_paths(path, &unused_paths);
-
-    // Check for mutable revs and warn the user.
-    let mutable_revs = config
-        .repos
-        .iter()
-        .filter_map(|repo| match repo {
-            // A rev is considered mutable if it doesn't contain a '.' (like a version)
-            // and is not a hexadecimal string (like a commit SHA).
-            Repo::Remote(repo)
-                if !repo.rev.contains('.') && !git::is_hex_revision(repo.rev.as_bytes()) =>
-            {
-                Some(repo)
-            }
-            _ => None,
-        })
-        .map(|repo| format!("{}: {}", repo.repo().cyan(), repo.rev.yellow()))
-        .join("\n");
-    if !mutable_revs.is_empty() {
-        warn_user!(
-            "{}",
-            indoc::formatdoc! { r"
-            The following repositories use mutable `rev` values (branches or moving tags):
-            {}
-            `prek` does not automatically detect changes to these references after the first install.
-            Use a tag or commit SHA for each `rev`, or run `prek update` to select the latest eligible tag.
-            See https://prek.j178.dev/reference/configuration/#rev for details.",
-            mutable_revs
-            }
-        );
+    for warning in config.warnings(&format!("`{}`", path.user_display().cyan())) {
+        warn_user!("{warning}");
     }
 
     Ok(config)
+}
+
+fn parse_included_config(path: &Path, content: &str) -> Result<Config, Error> {
+    let config: Config = deserialize_config(path, content)?;
+    config.reject_project_settings()?;
+    require_repos(path, content, &config)?;
+    config.validate_priorities()?;
+    Ok(config)
+}
+
+/// Read a local file in its role as an included file.
+pub(crate) fn load_local_include(path: &Path) -> Result<Config, Error> {
+    reject_included_manifest(path)?;
+    let content = fs_err::read_to_string(path)?;
+    let mut config = parse_included_config(path, &content)?;
+    config.resolve_relative_repo_sources(path)?;
+    Ok(config)
+}
+
+/// Parse an included file that was read from a Git repository.
+pub(crate) fn parse_git_include(path: &Path, content: &str) -> Result<Config, Error> {
+    reject_included_manifest(path)?;
+    let config = parse_included_config(path, content)?;
+    for remote in config.remote_repos() {
+        if is_filesystem_source(remote.repo()) {
+            return Err(Error::IncludedFilesystemRepo(remote.repo().to_owned()));
+        }
+    }
+    Ok(config)
+}
+
+fn reject_included_manifest(path: &Path) -> Result<(), Error> {
+    if is_language_manifest(path) {
+        return Err(Error::IncludedManifest(path.user_display().to_string()));
+    }
+    Ok(())
+}
+
+fn mutable_revs_warning(config: &Config) -> Option<String> {
+    let mutable_revs = config
+        .git_includes()
+        .map(|include| &include.remote)
+        .chain(config.remote_repos())
+        // A rev is considered mutable if it doesn't contain a '.' (like a version)
+        // and is not a hexadecimal string (like a commit SHA).
+        .filter(|repo| !repo.rev.contains('.') && !git::is_hex_revision(repo.rev.as_bytes()))
+        .map(|repo| format!("{}: {}", repo.repo().cyan(), repo.rev.yellow()))
+        .join("\n");
+    if mutable_revs.is_empty() {
+        return None;
+    }
+    Some(indoc::formatdoc! { r"
+        The following repositories use mutable `rev` values (branches or moving tags):
+        {mutable_revs}
+        `prek` does not automatically detect changes to these references after the first install.
+        Use a tag or commit SHA for each `rev`, or run `prek update` to select the latest eligible tag.
+        See https://prek.j178.dev/reference/configuration/#rev for details."
+    })
 }
 
 /// Read the manifest file from the given path.

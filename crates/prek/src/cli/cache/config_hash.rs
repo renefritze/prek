@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -25,8 +26,17 @@ pub(crate) fn config_hash(
     // Earlier steps in the job may have added projects since the last discovery.
     let workspace = Workspace::discover(store, root, config, Some(&selectors), true)?;
 
+    // The `rev` in the project config already identifies the content of a Git include.
+    let includes: BTreeSet<_> = workspace
+        .projects()
+        .iter()
+        .flat_map(|project| project.config().local_includes(project.config_dir()))
+        .collect();
+    let mut files: Vec<_> = workspace
+        .config_files()
+        .chain(includes.iter().map(PathBuf::as_path))
+        .collect();
     // Match prek-action's JavaScript string sort, including non-BMP filenames.
-    let mut files: Vec<_> = workspace.config_files().collect();
     files.sort_by_cached_key(|path| path.to_string_lossy().encode_utf16().collect::<Vec<_>>());
 
     let mut hash = Context::new(&SHA256);

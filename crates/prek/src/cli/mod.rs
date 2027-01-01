@@ -959,6 +959,11 @@ pub(crate) struct ValidateConfigArgs {
     /// Validate all configured hooks, cloning any missing repository revisions.
     #[arg(long)]
     pub(crate) full: bool,
+    /// Validate the files as shared files that projects list in `includes`.
+    ///
+    /// Project settings such as `exclude` are errors in these files.
+    #[arg(long)]
+    pub(crate) include: bool,
 }
 
 #[derive(Debug, Args)]
