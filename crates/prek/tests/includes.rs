@@ -320,6 +320,8 @@ fn invalid_entries() {
 #[test]
 fn invalid_files() {
     let context = TestEnv::new()
+        // Windows reports a different error if the whole folder is missing.
+        .with_file("ci/README.md", "")
         .with_config(format!("includes: [ci/base.yaml]\n{}", echo_file("own")))
         .init_git();
     let run = || {

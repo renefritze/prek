@@ -19,7 +19,7 @@ use crate::cli::update::source::{collect_repo_sources, evaluate_repo_source};
 use crate::cli::{ExitStatus, RepoTagPattern};
 use crate::concurrency::INTERNAL_CONCURRENCY;
 use crate::config::GlobPatterns;
-use crate::fs::{CWD, Simplified};
+use crate::fs::{CWD, Simplified, normalize_path};
 use crate::include::IncludedFile;
 use crate::printer::Printer;
 use crate::settings::{CliTagFilterOptions, FilesystemOptions, TagFilterOptions};
@@ -272,7 +272,9 @@ fn warn_local_include_repos(workspace: &Workspace) -> Result<()> {
             } else {
                 ("repositories that were", "them")
             };
-            let argument = path.user_display().to_string();
+            // Quoting would double every backslash in a Windows path.
+            let argument = normalize_path(path.user_display().to_string().into());
+            let argument = argument.to_string_lossy();
             let argument = shlex::try_quote(&argument)?;
             warn_user!(
                 "{} declares {count} remote {noun} not updated\n{} Run `prek update --config {argument}` to update {pronoun}.",
