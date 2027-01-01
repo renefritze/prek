@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use clap::builder::StyledStr;
 use clap_complete::CompletionCandidate;
 
-use crate::config::Repo;
+use crate::config::{Config, Repo};
 use crate::fs::{CWD, PathClean};
+use crate::include;
 use crate::store::Store;
 use crate::workspace::{Project, Workspace};
 
@@ -48,6 +49,7 @@ impl<'a> SelectorQuery<'a> {
 }
 
 struct SelectorCompleter {
+    store: Store,
     workspace: Workspace,
 }
 
@@ -57,12 +59,13 @@ impl SelectorCompleter {
         let root = Workspace::find_root(None, &CWD).ok()?;
         let workspace = Workspace::discover(&store, root, None, None, false).ok()?;
 
-        Some(Self { workspace })
+        Some(Self { store, workspace })
     }
 
     fn complete(&self, query: SelectorQuery<'_>) -> Vec<CompletionCandidate> {
         match query {
             SelectorQuery::Hook { fragment } => hook_candidates(
+                &self.store,
                 self.projects(),
                 fragment,
                 HookTarget::Workspace { explicit: true },
@@ -72,6 +75,7 @@ impl SelectorCompleter {
                 .find_project(project)
                 .map_or_default(|matched_project| {
                     hook_candidates(
+                        &self.store,
                         std::iter::once(matched_project),
                         fragment,
                         HookTarget::Project(project),
@@ -80,6 +84,7 @@ impl SelectorCompleter {
             SelectorQuery::HookOrProject { fragment } => {
                 let mut candidates = self.project_candidates(fragment);
                 candidates.extend(hook_candidates(
+                    &self.store,
                     self.projects(),
                     fragment,
                     HookTarget::Workspace { explicit: false },
@@ -182,34 +187,34 @@ impl<'a> ProjectPathQuery<'a> {
 }
 
 fn hook_candidates<'a>(
+    store: &Store,
     projects: impl IntoIterator<Item = &'a Project>,
     fragment: &str,
     target: HookTarget<'_>,
 ) -> Vec<CompletionCandidate> {
-    let mut hooks = BTreeMap::<&str, Option<&str>>::new();
+    let mut hooks = BTreeMap::<String, Option<String>>::new();
 
     for project in projects {
-        visit_hooks(project, |id, name| {
+        visit_hooks(store, project, |id, name| {
             if !matches_fragment(id, fragment) {
                 return;
             }
 
             hooks
-                .entry(id)
+                .entry(id.to_owned())
                 .and_modify(|current_name| {
                     if current_name.is_none() {
-                        *current_name = name;
+                        *current_name = name.map(ToOwned::to_owned);
                     }
                 })
-                .or_insert(name);
+                .or_insert_with(|| name.map(ToOwned::to_owned));
         });
     }
 
     hooks
         .into_iter()
         .map(|(id, name)| {
-            CompletionCandidate::new(target.render(id))
-                .help(name.map(|name| StyledStr::from(name.to_owned())))
+            CompletionCandidate::new(target.render(&id)).help(name.map(StyledStr::from))
         })
         .collect()
 }
@@ -244,9 +249,17 @@ impl HookTarget<'_> {
     }
 }
 
-fn visit_hooks<'a>(project: &'a Project, mut visit: impl FnMut(&'a str, Option<&'a str>)) {
-    for hook in project.config().repos.iter().flat_map(Repo::hooks) {
-        visit(hook.id, hook.name);
+fn visit_hooks(store: &Store, project: &Project, mut visit: impl FnMut(&str, Option<&str>)) {
+    let mut visit_config = |config: &Config| {
+        for hook in config.repos.iter().flat_map(Repo::hooks) {
+            visit(hook.id, hook.name);
+        }
+    };
+
+    visit_config(project.config());
+    // Completion cannot report errors, so offer what the readable includes define.
+    for file in include::read_cached(store, project.config(), project.config_dir()).flatten() {
+        visit_config(&file.config);
     }
 }
 

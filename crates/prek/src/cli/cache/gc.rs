@@ -16,6 +16,7 @@ use crate::cli::ExitStatus;
 use crate::cli::run::InstallCache;
 use crate::config::{self, Error as ConfigError, Repo as ConfigRepo, load_config};
 use crate::hook::{HookEnvRequirement, HookSpec, InstallInfo, Repo as HookRepo};
+use crate::include;
 use crate::printer::Printer;
 use crate::store::{CacheBucket, ExclusiveStore, RepoMarker, Store, StoreWriteGuard, ToolBucket};
 
@@ -204,12 +205,27 @@ pub(crate) async fn gc(mode: GcMode<'_>, verbose: bool, printer: Printer) -> Res
         };
         kept_configs.insert(config_path);
 
-        used_env_requirements.extend(hook_env_requirements_from_config(store, &config));
+        let mut includes = Vec::new();
+        let config_dir = config_path.parent().unwrap_or(config_path);
+        for include in include::read_cached(store, &config, config_dir) {
+            match include {
+                Ok(include) => includes.push(include),
+                Err(err) => {
+                    let err = anyhow::Error::from(err);
+                    warn!(path = %config_path.display(), "{err:#}, skipping include for GC");
+                }
+            }
+        }
 
         // Mark repos referenced by this config (if present in store).
         // We do this via config parsing (no clone), so GC won't keep repos for missing configs.
-        for repo in &config.repos {
-            if let ConfigRepo::Remote(remote) = repo {
+        for include in config.git_includes() {
+            let remote = &include.remote;
+            used_repo_keys.insert(Store::repo_key(remote.source(), &remote.rev));
+        }
+        for file in includes.iter().map(|file| &file.config).chain([&config]) {
+            used_env_requirements.extend(hook_env_requirements(store, &config, &file.repos));
+            for remote in file.remote_repos() {
                 used_repo_keys.insert(Store::repo_key(remote.source(), &remote.rev));
             }
         }
@@ -383,13 +399,15 @@ fn print_removed_details(printer: Printer, verb: &str, removal: &Removal) -> Res
     Ok(())
 }
 
-fn hook_env_requirements_from_config(
+/// `repos` can come from an included file, but defaults always come from the project `config`.
+fn hook_env_requirements(
     store: &Store,
     config: &config::Config,
+    repos: &[ConfigRepo],
 ) -> Vec<HookEnvRequirement> {
     let mut requirements = Vec::new();
 
-    for repo_config in &config.repos {
+    for repo_config in repos {
         match repo_config {
             ConfigRepo::Remote(repo_config) => {
                 let repo_path = store.repo_path(repo_config.source(), &repo_config.rev);

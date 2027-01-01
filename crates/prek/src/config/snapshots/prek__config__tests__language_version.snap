@@ -6,6 +6,7 @@ Ok(
     Config {
         update: None,
         priorities: {},
+        includes: [],
         repos: [
             Local(
                 LocalRepo {

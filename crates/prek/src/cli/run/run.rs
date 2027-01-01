@@ -30,7 +30,7 @@ use crate::cli::run::{
 use crate::cli::{ExitStatus, RunArgs, RunExtraArgs, RunOptions, flag};
 use crate::concurrency::HOOK_CONCURRENCY;
 use crate::config::{HideStatus, PassFilenames, Stage};
-use crate::fs::CWD;
+use crate::fs::{CWD, Simplified};
 use crate::hook::{Hook, InstalledHook};
 use crate::printer::Printer;
 use crate::settings::FilesystemOptions;
@@ -233,6 +233,8 @@ async fn execute(
         return Ok(ExitStatus::Failure);
     }
 
+    warn_uninstalled_stages(&selected_hooks, hook_stage, origin);
+
     let (stage_filter, input_mode) =
         infer_stage_and_input_mode(hook_stage, has_group_filters, &selected_hooks, &selectors);
     output.set_stage(stage_filter);
@@ -408,6 +410,49 @@ fn infer_stage_and_input_mode(
     };
 
     (Some(stage), RunInputMode::from(stage))
+}
+
+/// `prek install` ignores included files, so an included hook may need a Git hook that the
+/// project never installs. Nothing in the project's own config would explain why the hook
+/// does not run.
+fn warn_uninstalled_stages(
+    selected_hooks: &[SelectedHook],
+    hook_stage: Option<Stage>,
+    origin: RunOrigin,
+) {
+    for hook in selected_hooks.iter().filter_map(HookPlan::as_run) {
+        let Some(file) = &hook.included_from else {
+            continue;
+        };
+        let config = hook.project().config();
+        let is_installed = match &config.default_install_hook_types {
+            Some(types) if !types.is_empty() => types
+                .iter()
+                .any(|&hook_type| hook.stages.contains(hook_type.into())),
+            _ => hook.stages.contains(Stage::PreCommit),
+        };
+        // With `prek install --hook-type`, Git can run a stage that the config does not list.
+        let is_running = origin == RunOrigin::GitHook
+            && hook_stage.is_some_and(|stage| hook.stages.contains(stage));
+        if is_installed || is_running || hook.stages.contains(Stage::Manual) {
+            continue;
+        }
+
+        let stages = hook
+            .stages
+            .iter()
+            .map(|stage| format!("`{stage}`"))
+            .collect::<Vec<_>>();
+        let noun = if stages.len() == 1 { "stage" } else { "stages" };
+        warn_user!(
+            "Hook `{}` from {file} only runs in the {} {noun}, which this project does not install\n{} Add {} to `default_install_hook_types` in `{}`, then run `prek install`.",
+            hook.id,
+            stages.join(", "),
+            "hint:".bold().yellow(),
+            stages.join(" or "),
+            hook.project().config_file().user_display(),
+        );
+    }
 }
 
 fn uses_only_message_file_input(hook: &Hook) -> bool {

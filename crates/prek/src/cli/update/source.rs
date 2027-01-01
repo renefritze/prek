@@ -6,13 +6,13 @@ use crate::cli::update::config::read_frozen_refs;
 use crate::cli::update::repository::{
     UpdateRepository, checkout_and_validate_manifest, get_tags_pointing_at_revision,
     is_commit_present, resolve_revision_to_commit, select_best_tag, select_update_revision,
+    validate_included_file,
 };
 use crate::cli::update::{
     FrozenMismatch, FrozenMismatchAction, FrozenMismatchReason, PinCheck, RepoSource, RepoTarget,
-    RepoUpdate, RepoUsage, ResolvedRepoUpdate, Revision, RevisionSelection, TagFilters,
-    TagTimestamp,
+    RepoUpdate, RepoUsage, RequiredContent, ResolvedRepoUpdate, Revision, RevisionSelection,
+    TagFilters, TagTimestamp,
 };
-use crate::config::Repo;
 use crate::fs::Simplified;
 use crate::git::GitOid;
 use crate::settings::{CliTagFilterOptions, FilesystemOptions, TagFilterOptions, UpdateSettings};
@@ -27,7 +27,7 @@ struct RepoTargetKey<'a> {
     cooldown_days: u8,
     freeze: bool,
     tag_filters: TagFilterOptions,
-    required_hook_ids: Vec<&'a str>,
+    required_content: RequiredContent<'a>,
 }
 
 impl<'a> RepoTargetKey<'a> {
@@ -38,7 +38,7 @@ impl<'a> RepoTargetKey<'a> {
             cooldown_days: self.cooldown_days,
             freeze: self.freeze,
             tag_filters: TagFilters::from_options(self.tag_filters)?,
-            required_hook_ids: self.required_hook_ids,
+            required_content: self.required_content,
             usages,
         })
     }
@@ -59,11 +59,24 @@ pub(super) fn collect_repo_sources<'a>(
 
     for project in workspace.projects() {
         let config = project.config();
-        let remote_repos = config.repos.iter().filter_map(|repo| match repo {
-            Repo::Remote(repo) => Some(repo),
-            _ => None,
+        let git_includes = config.git_includes().map(|include| {
+            (
+                &include.remote,
+                RequiredContent::IncludedFile(&include.path),
+            )
         });
-        let remote_count = remote_repos.clone().count();
+        let hook_repos = config.remote_repos().map(|repo| {
+            let mut hook_ids = repo
+                .hooks
+                .iter()
+                .map(|hook| hook.id.as_str())
+                .collect::<Vec<_>>();
+            hook_ids.sort_unstable();
+            hook_ids.dedup();
+            (repo, RequiredContent::Hooks(hook_ids))
+        });
+        let remote_repos = git_includes.chain(hook_repos).collect::<Vec<_>>();
+        let remote_count = remote_repos.len();
         if remote_count == 0 {
             continue;
         }
@@ -84,7 +97,9 @@ pub(super) fn collect_repo_sources<'a>(
             );
         }
 
-        for (remote_index, (remote_repo, frozen_ref)) in remote_repos.zip(frozen_refs).enumerate() {
+        for (remote_index, ((remote_repo, required_content), frozen_ref)) in
+            remote_repos.into_iter().zip(frozen_refs).enumerate()
+        {
             let UpdateSettings {
                 cooldown_days,
                 freeze,
@@ -98,14 +113,6 @@ pub(super) fn collect_repo_sources<'a>(
                 filesystem,
             );
 
-            let mut required_hook_ids = remote_repo
-                .hooks
-                .iter()
-                .map(|hook| hook.id.as_str())
-                .collect::<Vec<_>>();
-            required_hook_ids.sort_unstable();
-            required_hook_ids.dedup();
-
             let targets = repo_sources.entry(remote_repo.source()).or_default();
             let target_key = RepoTargetKey {
                 repo: remote_repo.repo(),
@@ -113,7 +120,7 @@ pub(super) fn collect_repo_sources<'a>(
                 cooldown_days,
                 freeze,
                 tag_filters,
-                required_hook_ids,
+                required_content,
             };
             targets.entry(target_key).or_default().push(RepoUsage {
                 project,
@@ -301,7 +308,12 @@ async fn evaluate_repo_target<'a>(
         (rev, None)
     };
 
-    checkout_and_validate_manifest(repo, &rev, &target.required_hook_ids).await?;
+    match &target.required_content {
+        RequiredContent::Hooks(hook_ids) => {
+            checkout_and_validate_manifest(repo, &rev, hook_ids).await?;
+        }
+        RequiredContent::IncludedFile(path) => validate_included_file(repo, &rev, path).await?,
+    }
 
     Ok(ResolvedRepoUpdate {
         revision: Revision { rev, frozen },

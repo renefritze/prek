@@ -164,6 +164,8 @@ They also work in any `entry` that is split into command arguments. Shell script
 - `{config_dir}` is the absolute directory containing the project's prek
   configuration file. With `-c`, it is the directory of the specified config.
   In a workspace, each hook uses its own project's config.
+  A hook from an [included file](reference/configuration.md#includes) uses the
+  directory of that file.
 - `{hook_repo}` is the cached checkout of the pinned revision for a remote hook.
   For hooks without a checkout, it is the project directory.
 

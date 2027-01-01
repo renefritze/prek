@@ -42,6 +42,7 @@ mod hook;
 mod hook_entry;
 mod hooks;
 mod http;
+mod include;
 mod install_source;
 mod languages;
 mod libc;
@@ -364,7 +365,7 @@ async fn run(cli: Cli) -> Result<ExitStatus> {
             command: CacheCommand::Clean | CacheCommand::GC(_) | CacheCommand::ConfigHash(_),
         }) => unreachable!("these cache commands are dispatched before initializing the store"),
         Command::ValidateConfig(args) => {
-            cli::validate_configs(&store, args.configs, args.full, printer).await
+            cli::validate_configs(&store, args.configs, args.full, args.include, printer).await
         }
         Command::ValidateManifest(args) => cli::validate_manifest(args.manifests, printer).await,
         Command::SampleConfig(args) => cli::sample_config(args.file.into(), args.format, printer),

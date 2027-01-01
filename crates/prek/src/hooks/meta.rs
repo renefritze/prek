@@ -14,8 +14,9 @@ use crate::cli::run::{
 use crate::config::{FilePattern, HookOptions, Language, MetaHook, has_project_config};
 use crate::hook::{Hook, HookEffect, Repo};
 use crate::hooks::{BuiltinHooks, HookOutput};
+use crate::include;
 use crate::store::Store;
-use crate::workspace::Project;
+use crate::workspace::{self, Project};
 
 // For builtin hooks (meta hooks and builtin pre-commit-hooks), they are not run
 // in the project root like other hooks. Instead, they run in the workspace root.
@@ -48,6 +49,8 @@ impl MetaHooks {
     pub(crate) fn effect(self) -> HookEffect {
         match self {
             // Loading hook manifests can populate the shared repository cache.
+            // `check-useless-excludes` only does so for a Git include of a project outside
+            // the run, which no running hook uses.
             Self::CheckHooksApply => HookEffect::WorkspaceReadOnly,
             Self::CheckUselessExcludes | Self::Identity => HookEffect::ReadOnly,
         }
@@ -63,7 +66,7 @@ impl MetaHooks {
         let progress = reporter.on_run_start(hook, filenames.len());
         let result = match self {
             Self::CheckHooksApply => check_hooks_apply(store, hook, filenames).await,
-            Self::CheckUselessExcludes => check_useless_excludes(hook, filenames).await,
+            Self::CheckUselessExcludes => check_useless_excludes(store, hook, filenames).await,
             Self::Identity => Ok(identity(hook, filenames)),
         };
         reporter.on_run_complete(progress);
@@ -136,10 +139,15 @@ pub(crate) async fn check_hooks_apply(
     let tag_cache = FileTagCache::from_paths(&input);
 
     for project in projects {
-        let project_hooks = project
-            .init_hooks(&store.write_lock().await?)
-            .await
-            .context("Failed to init hooks")?;
+        let project_hooks = match project.init_hooks(&store.write_lock().await?).await {
+            Ok(hooks) => hooks,
+            Err(workspace::Error::Include(err)) => {
+                code = 1;
+                report_include_error(&mut output, err)?;
+                continue;
+            }
+            Err(err) => return Err(err).context("Failed to init hooks"),
+        };
         let hooks = project_hooks
             .iter()
             .filter(|hook| {
@@ -200,6 +208,13 @@ pub(crate) async fn check_hooks_apply(
     Ok(HookOutput::unchanged(code, output))
 }
 
+/// The checked config can belong to a project outside the run, whose broken include must not
+/// stop the other hooks.
+fn report_include_error(output: &mut Vec<u8>, err: include::Error) -> Result<()> {
+    writeln!(output, "{:#}", anyhow::Error::from(err))?;
+    Ok(())
+}
+
 fn load_meta_projects(hook: &Hook, filenames: &[&Path]) -> Result<Vec<Project>> {
     let relative_path = hook.project().relative_path();
     filenames
@@ -233,7 +248,11 @@ fn matches_patterns(
 }
 
 /// Ensures that exclude directives apply to any file in the repository.
-pub(crate) async fn check_useless_excludes(hook: &Hook, filenames: &[&Path]) -> Result<HookOutput> {
+pub(crate) async fn check_useless_excludes(
+    store: &Store,
+    hook: &Hook,
+    filenames: &[&Path],
+) -> Result<HookOutput> {
     let projects = load_meta_projects(hook, filenames)?;
     if projects.is_empty() {
         return Ok(HookOutput::unchanged(0, Vec::new()));
@@ -268,9 +287,19 @@ pub(crate) async fn check_useless_excludes(hook: &Hook, filenames: &[&Path]) -> 
             )?;
         }
 
+        let includes = match project.load_includes(store, true).await {
+            Ok(includes) => includes.files,
+            Err(err) => {
+                code = 1;
+                report_include_error(&mut output, err)?;
+                continue;
+            }
+        };
         let mut hook_options = Vec::new();
-        for repo in &config.repos {
-            hook_options.extend(repo.hooks().map(|hook| (hook.id, hook.options)));
+        for config in includes.iter().map(|file| &file.config).chain([config]) {
+            for repo in &config.repos {
+                hook_options.extend(repo.hooks().map(|hook| (hook.id, hook.options)));
+            }
         }
         if hook_options.iter().all(|(_, opts)| opts.exclude.is_none()) {
             continue;

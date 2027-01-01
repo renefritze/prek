@@ -108,6 +108,42 @@ In YAML, quote regular expressions containing backslashes, for example
 `files: '\.rs$'`. YAML anchors, aliases, and merge keys can reuse repeated
 configuration.
 
+### Share hooks between projects
+
+`includes` adds hooks that are defined in another file, either in the same
+repository or at a fixed `rev` of a Git repository:
+
+=== "prek.toml"
+
+    ```toml
+    includes = [
+      "ci/hooks/base.yaml",
+      { repo = "https://github.com/org/prek-shared", rev = "v1.4.0", path = "python.yaml" },
+    ]
+    ```
+
+=== ".pre-commit-config.yaml"
+
+    ```yaml
+    includes:
+      - ci/hooks/base.yaml
+      - repo: https://github.com/org/prek-shared
+        rev: v1.4.0
+        path: python.yaml
+    ```
+
+The included file lists its hooks under `repos`, like a project config. It cannot
+change project settings. Before publishing a shared file, check it with
+`prek validate-config --include --full python.yaml`, and then tag a release.
+
+!!! warning
+
+    `pre-commit` and older versions of `prek` skip included hooks if the config also
+    has `repos`. Leave out `repos` to make them fail instead.
+
+See [`includes`](reference/configuration.md#includes) for the rules on paths, order, and
+duplicate hooks.
+
 ## Choose which files and stages to check
 
 A hook's `files`, `exclude`, `types`, `types_or`, and `exclude_types` options

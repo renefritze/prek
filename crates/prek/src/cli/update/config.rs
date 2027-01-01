@@ -4,6 +4,9 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use regex::Regex;
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer};
+use serde_saphyr::Spanned;
 
 use crate::config::parse_project_toml;
 use crate::fs::Simplified;
@@ -20,9 +23,119 @@ static YAML_REV_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static YAML_REV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^(\s+)rev:(\s*)(['"]?)([^\s#]+)(.*)(\r?\n)$"#)
+    Regex::new(r#"^(\s+)rev:(\s*)(['"]?)([^\s#]+)(.*?)(\r?\n)?$"#)
         .expect("YAML rev regex must be valid")
 });
+
+/// The `repo` and `rev` of one entry in `repos` or `includes`.
+#[derive(Default, Deserialize)]
+struct YamlRevisionEntry {
+    repo: Option<String>,
+    rev: Option<Spanned<String>>,
+}
+
+impl YamlRevisionEntry {
+    fn is_remote(&self) -> bool {
+        self.repo
+            .as_deref()
+            .is_some_and(|repo| !matches!(repo, "local" | "meta" | "builtin"))
+    }
+}
+
+/// An entry of `includes`, which is a plain path or a mapping. An untagged enum would lose
+/// the source locations.
+struct YamlInclude(YamlRevisionEntry);
+
+impl<'de> Deserialize<'de> for YamlInclude {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IncludeVisitor;
+
+        impl<'de> Visitor<'de> for IncludeVisitor {
+            type Value = YamlInclude;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a path or a mapping")
+            }
+
+            fn visit_str<E>(self, _path: &str) -> Result<Self::Value, E> {
+                Ok(YamlInclude(YamlRevisionEntry::default()))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                YamlRevisionEntry::deserialize(MapAccessDeserializer::new(map)).map(YamlInclude)
+            }
+        }
+
+        deserializer.deserialize_any(IncludeVisitor)
+    }
+}
+
+/// Find the line of each `rev` by its entry, or return `None` for a config without Git
+/// includes. Lines are zero-based, in the order of `includes` and then `repos`.
+///
+/// Without Git includes, all `rev` lines belong to `repos`, and counting them is enough. It
+/// also finds a `rev` that entries inherit through a merge key. With Git includes, a count
+/// cannot tell which section an inherited `rev` belongs to, so every entry needs its own.
+fn yaml_revision_lines(path: &Path, content: &str) -> Result<Option<Vec<usize>>> {
+    #[derive(Deserialize)]
+    struct Includes {
+        #[serde(default)]
+        includes: Vec<YamlInclude>,
+    }
+    #[derive(Deserialize)]
+    struct Repos {
+        #[serde(default)]
+        repos: Vec<YamlRevisionEntry>,
+    }
+
+    let parse_context = || format!("Failed to parse `{}`", path.user_display());
+    let Includes { includes } = serde_saphyr::from_str(content).with_context(parse_context)?;
+    if !includes.iter().any(|include| include.0.is_remote()) {
+        return Ok(None);
+    }
+    let Repos { repos } = serde_saphyr::from_str(content).with_context(parse_context)?;
+
+    let lines = content.split_inclusive('\n').collect::<Vec<_>>();
+    includes
+        .into_iter()
+        .map(|include| include.0)
+        .chain(repos)
+        .filter(YamlRevisionEntry::is_remote)
+        .map(|entry| {
+            entry
+                .rev
+                .as_ref()
+                .and_then(|rev| own_revision_line(rev, &lines))
+                .with_context(|| {
+                    format!(
+                        "Cannot find the `rev` of `{}` in `{}`. In a configuration with Git includes, write each `rev` on its own line of the entry it belongs to, without anchors, aliases, or merge keys",
+                        entry.repo.unwrap_or_default(),
+                        path.user_display()
+                    )
+                })
+        })
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// Return the line of a `rev` that can be replaced without affecting anything else.
+fn own_revision_line(rev: &Spanned<String>, lines: &[&str]) -> Option<usize> {
+    // The locations differ if the value comes from an alias or a merge key.
+    if rev.referenced != rev.defined {
+        return None;
+    }
+    let index = usize::try_from(rev.defined.line()).ok()?.checked_sub(1)?;
+    let caps = YAML_REV_RE.captures(lines.get(index)?)?;
+    // Anything besides the value and a comment, such as an anchor or the comma of a flow
+    // mapping, would be lost when the line is rewritten.
+    let value = caps[4].strip_suffix(&caps[3])?;
+    let rest = caps[5].trim_start();
+    if value == rev.value && (rest.is_empty() || rest.starts_with('#')) {
+        Some(index)
+    } else {
+        None
+    }
+}
 
 fn parse_frozen_ref(line: &str, line_number: usize, comment_start: usize) -> FrozenRef {
     let Some(captures) = FROZEN_REF_RE.captures_at(line, comment_start) else {
@@ -73,12 +186,19 @@ pub(super) fn read_frozen_refs(path: &Path) -> Result<Vec<FrozenRef>> {
                 })
                 .collect())
         }
-        _ => Ok(content
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| YAML_REV_LINE_RE.is_match(line))
-            .map(|(index, line)| parse_frozen_ref(line, index + 1, 0))
-            .collect()),
+        _ => {
+            let lines = content.lines().collect::<Vec<_>>();
+            let rev_lines = match yaml_revision_lines(path, &content)? {
+                Some(rev_lines) => rev_lines,
+                None => (0..lines.len())
+                    .filter(|&index| YAML_REV_LINE_RE.is_match(lines[index]))
+                    .collect(),
+            };
+            Ok(rev_lines
+                .into_iter()
+                .map(|index| parse_frozen_ref(lines[index], index + 1, 0))
+                .collect())
+        }
     }
 }
 
@@ -87,7 +207,7 @@ fn inline_comment_spacing(comment: &str) -> Option<&str> {
     spacing.chars().all(char::is_whitespace).then_some(spacing)
 }
 
-/// Rewrites one config file with the resolved revisions for its remote repos.
+/// Rewrites one config file with the resolved revisions for its Git includes and remote repos.
 pub(super) async fn write_new_config(path: &Path, revisions: &[Option<Revision>]) -> Result<()> {
     let content = fs_err::tokio::read_to_string(path).await?;
     let new_content = match path.extension() {
@@ -109,15 +229,27 @@ pub(super) async fn write_new_config(path: &Path, revisions: &[Option<Revision>]
     Ok(())
 }
 
+/// Find each `rev` in the order of `includes` and then `repos`. In the file, the two sections
+/// can appear the other way around.
 fn toml_revision_spans(path: &Path, content: &str) -> Result<Vec<Range<usize>>> {
     let config = parse_project_toml(path, content)?;
-    let repos = config
-        .get_ref()
-        .get("repos")
-        .and_then(|v| v.get_ref().as_array())
-        .with_context(|| format!("Missing `repos` array in `{}`", path.user_display()))?;
+    let entries = |key| {
+        config
+            .get_ref()
+            .get(key)
+            .and_then(|v| v.get_ref().as_array())
+    };
+    let includes = entries("includes");
+    let repos = entries("repos");
+    if includes.is_none() && repos.is_none() {
+        anyhow::bail!("Missing `repos` array in `{}`", path.user_display());
+    }
+    let git_includes = includes
+        .into_iter()
+        .flatten()
+        .filter(|include| include.get_ref().get("repo").is_some());
     let mut rev_spans = Vec::new();
-    for repo in repos {
+    for repo in git_includes.chain(repos.into_iter().flatten()) {
         let repo = repo.get_ref();
         let name = repo.get("repo").and_then(|v| v.get_ref().as_str());
         if matches!(name, Some("local" | "meta" | "builtin")) {
@@ -153,7 +285,9 @@ pub(super) fn render_updated_toml_config(
 
     let mut output = String::with_capacity(content.len());
     let mut last_end = 0;
-    for (span, revision) in rev_spans.into_iter().zip(revisions) {
+    let mut replacements = rev_spans.into_iter().zip(revisions).collect::<Vec<_>>();
+    replacements.sort_unstable_by_key(|(span, _)| span.start);
+    for (span, revision) in replacements {
         let Some(revision) = revision else {
             continue;
         };
@@ -193,17 +327,12 @@ pub(super) fn render_updated_yaml_config(
         .map(ToString::to_string)
         .collect::<Vec<_>>();
 
-    let rev_lines = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(line_no, line)| {
-            if YAML_REV_RE.is_match(line) {
-                Some(line_no)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
+    let rev_lines = match yaml_revision_lines(path, content)? {
+        Some(rev_lines) => rev_lines,
+        None => (0..lines.len())
+            .filter(|&index| YAML_REV_RE.is_match(&lines[index]))
+            .collect(),
+    };
 
     if rev_lines.len() != revisions.len() {
         anyhow::bail!(
@@ -238,7 +367,11 @@ pub(super) fn render_updated_yaml_config(
 
         lines[*line_no] = format!(
             "{}rev:{}{}{}{}",
-            &caps[1], &caps[2], new_rev, comment, &caps[6]
+            &caps[1],
+            &caps[2],
+            new_rev,
+            comment,
+            caps.get(6).map_or("", |newline| newline.as_str())
         );
     }
 

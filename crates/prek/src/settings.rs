@@ -33,29 +33,30 @@ where
     }
 }
 
-pub(crate) fn warn_unused_paths(path: &Path, entries: &[String]) {
+/// `file` is the quoted name of the file that contains the keys.
+pub(crate) fn unused_paths_warning(
+    file: &str,
+    entries: &[String],
+    hint: Option<&str>,
+) -> Option<String> {
     if entries.is_empty() {
-        return;
+        return None;
     }
+
+    let hint = hint.map_or_default(|hint| format!("\n{} {hint}", "hint:".yellow().bold()));
 
     if entries.len() < 4 {
         let inline = entries
             .iter()
             .map(|entry| format!("`{}`", entry.yellow()))
             .join(", ");
-        warn_user!(
-            "Ignored unexpected keys in `{}`: {inline}",
-            path.user_display().cyan()
-        );
+        Some(format!("Ignored unexpected keys in {file}: {inline}{hint}"))
     } else {
         let list = entries
             .iter()
             .map(|entry| format!("  - `{}`", entry.yellow()))
             .join("\n");
-        warn_user!(
-            "Ignored unexpected keys in `{}`:\n{list}",
-            path.user_display().cyan()
-        );
+        Some(format!("Ignored unexpected keys in {file}:\n{list}{hint}"))
     }
 }
 
@@ -113,7 +114,10 @@ impl FilesystemOptions {
 
         let options: Options = toml::from_str(&content)
             .with_context(|| format!("Failed to parse global config `{}`", path.display()))?;
-        warn_unused_paths(path, &options.unused_paths());
+        let file = format!("`{}`", path.user_display().cyan());
+        if let Some(warning) = unused_paths_warning(&file, &options.unused_paths(), None) {
+            warn_user!("{warning}");
+        }
 
         Ok(Some(Self(options)))
     }

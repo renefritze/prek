@@ -11,6 +11,8 @@ build script:
 
 - Review remote repository URLs, revisions, hook entries, and additional
   dependencies.
+- Review [included files](reference/configuration.md#includes) as well. Their hooks can
+  run any command, so an include means trusting whoever controls the file.
 - Review local hooks and checked-in scripts, especially entries that explicitly
   invoke a shell.
 - Inspect configuration changes in pull requests before running them locally.
@@ -29,6 +31,10 @@ be treated as repeatable pins.
 
 Use `prek update --freeze` to write commit SHAs when immutable pins are required.
 Review the resulting revision changes before committing them.
+
+The same applies to the `rev` of a Git include. When it changes, review the diff of the
+included file too. An existing clone does not follow a branch, so machines that use a
+branch as `rev` can end up with different hooks.
 
 ## Downloads and checksums
 

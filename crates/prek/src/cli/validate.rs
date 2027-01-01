@@ -10,19 +10,39 @@ use crate::fs::Simplified;
 use crate::printer::{Printer, display_error};
 use crate::store::Store;
 use crate::warn_user;
-use crate::workspace::Project;
+use crate::workspace::{Project, SkippedRepos};
 
 pub(crate) async fn validate_configs(
     store: &Store,
     configs: Vec<PathBuf>,
     full: bool,
+    include: bool,
     printer: Printer,
 ) -> Result<ExitStatus> {
     validate_files(configs, "configs", printer, async |path| {
-        let skipped = Project::from_config_file(path.into(), None)?
+        let project = if include {
+            Project::from_included_file(path)?
+        } else {
+            Project::from_config_file(path.into(), None)?
+        };
+        let SkippedRepos {
+            includes: skipped_includes,
+            hooks: skipped,
+        } = project
             .validate_hooks(store, full)
             .await
             .with_context(|| format!("Failed to validate hooks in `{}`", path.user_display()))?;
+        if skipped_includes > 0 {
+            let (noun, pronoun) = if skipped_includes == 1 {
+                ("repository", "it")
+            } else {
+                ("repositories", "them")
+            };
+            warn_user!(
+                "Skipped included files from {skipped_includes} uncached {noun} in `{}`. Use `--full` to validate {pronoun}.",
+                path.user_display()
+            );
+        }
         if skipped > 0 {
             let noun = if skipped == 1 {
                 "repository"

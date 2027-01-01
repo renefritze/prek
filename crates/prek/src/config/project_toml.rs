@@ -20,6 +20,11 @@ fn manifest_sections(path: &Path) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Whether prek settings in this file live next to the settings of another tool.
+pub(super) fn is_language_manifest(path: &Path) -> bool {
+    manifest_sections(path).is_some()
+}
+
 fn take_section<'a>(mut document: DeTable<'a>, sections: &[&str]) -> Option<Spanned<DeValue<'a>>> {
     sections.iter().find_map(|section| {
         let (parents, key) = section.rsplit_once('.')?;

@@ -50,6 +50,7 @@ These entries are implemented by `prek` and are not part of the documented upstr
 They work in both YAML and TOML, but they only matter for compatibility if you share a YAML config with upstream `pre-commit`.
 
 - Top-level:
+    - [`includes`](reference/configuration.md#prek-only-includes), which upstream `pre-commit` skips with a warning if the config also has `repos`
     - [`update`](reference/configuration.md#update)
     - [`default_env`](reference/configuration.md#default_env)
     - [`priorities`](reference/configuration.md#priorities)

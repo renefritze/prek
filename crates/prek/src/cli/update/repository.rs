@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use crate::fs::LockedFile;
 use crate::git::{GitOid, TempRepo};
 use crate::process::Cmd;
 use crate::store::{REPO_MARKER, Store};
-use crate::{config, git};
+use crate::{config, git, include};
 
 /// Each check gets a clean index and worktree. The object database and upstream
 /// refs survive until cache GC. A source lock keeps those refs stable throughout
@@ -472,6 +473,31 @@ pub(super) async fn checkout_and_validate_manifest(
         );
     }
 
+    Ok(())
+}
+
+/// Verifies that the candidate revision still has the included file, and that it is valid.
+pub(super) async fn validate_included_file(
+    repo: &UpdateRepository<'_>,
+    rev: &str,
+    path: &Path,
+) -> Result<()> {
+    // The update cache has no file contents, so Git may download this one. Do that without
+    // blocking the checks of other repositories. The read below then finds it locally and
+    // reports any problem.
+    repo.command()?
+        .args(["cat-file", "blob"])
+        .arg(format!("{rev}:{}", path.display()))
+        .check(false)
+        .output()
+        .await?;
+
+    if let Err(err) = include::read_committed(|| repo.command(), rev, path) {
+        anyhow::bail!(
+            "Cannot update to rev `{rev}`, included file `{}` is not usable: {err:#}",
+            path.display()
+        );
+    }
     Ok(())
 }
 

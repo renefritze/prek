@@ -1,6 +1,6 @@
 use crate::config::{
-    BuiltinHook, BuiltinRepo, FilePattern, LocalHook, LocalRepo, MetaHook, MetaRepo, PassFilenames,
-    RemoteHook, RemoteRepo, Repo, Stage, Stages, StringOrList,
+    BuiltinHook, BuiltinRepo, FilePattern, Include, LocalHook, LocalRepo, MetaHook, MetaRepo,
+    PassFilenames, RemoteHook, RemoteRepo, Repo, Stage, Stages, StringOrList,
 };
 use std::borrow::Cow;
 
@@ -384,6 +384,57 @@ impl schemars::JsonSchema for BuiltinRepo {
     }
 }
 
+impl schemars::JsonSchema for Include {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("Include")
+    }
+
+    fn json_schema(_gen: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "A file with more hooks, either local or in a Git repository.",
+            "oneOf": [
+                {
+                    "type": "string",
+                    "description": "A local path, relative to this configuration file.",
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "A local path, relative to this configuration file.",
+                        },
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "repo": {
+                            "type": "string",
+                            "not": {
+                                "enum": ["local", "meta", "builtin"],
+                            },
+                            "description": "The Git repository that contains the file.",
+                        },
+                        "rev": {
+                            "type": "string",
+                            "description": "The revision to read the file from.",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "The path of the file, relative to the root of the repository.",
+                        },
+                    },
+                    "required": ["repo", "rev", "path"],
+                    "additionalProperties": false,
+                },
+            ],
+        })
+    }
+}
+
 impl schemars::JsonSchema for Repo {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("Repo")
@@ -416,6 +467,7 @@ mod _gen {
     use anyhow::bail;
     use prek_consts::env_vars::EnvVars;
     use pretty_assertions::StrComparison;
+    use std::borrow::Cow;
     use std::path::PathBuf;
 
     const ROOT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
@@ -440,6 +492,45 @@ mod _gen {
         serde_json::to_string_pretty(&schema).unwrap() + "\n"
     }
 
+    /// A file listed in `includes`: a project config limited to the keys that describe hooks.
+    struct IncludedFile;
+
+    impl schemars::JsonSchema for IncludedFile {
+        fn schema_name() -> Cow<'static, str> {
+            Cow::Borrowed("IncludedFile")
+        }
+
+        fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            const ALLOWED_KEYS: &[&str] = &["priorities", "repos", "minimum_prek_version"];
+
+            let mut schema = <Config as schemars::JsonSchema>::json_schema(generator);
+            let root = schema.ensure_object();
+            root.insert(
+                "$id".into(),
+                "https://raw.githubusercontent.com/j178/prek/main/prek-include.schema.json".into(),
+            );
+            root.remove("anyOf");
+            root.insert("title".into(), "prek included file".into());
+            root.insert(
+                "description".into(),
+                "A file that prek projects list in `includes`.".into(),
+            );
+            root.insert("required".into(), serde_json::json!(["repos"]));
+            if let Some(properties) = root
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for (key, property) in properties.iter_mut() {
+                    if !ALLOWED_KEYS.contains(&key.as_str()) {
+                        *property = false.into();
+                    }
+                }
+                properties["repos"]["description"] = "Hook repositories.".into();
+            }
+            schema
+        }
+    }
+
     #[test]
     fn generate_json_schema() -> anyhow::Result<()> {
         let mode = if EnvVars::PREK_GENERATE.is_set() {
@@ -451,6 +542,7 @@ mod _gen {
         let schemas = [
             ("prek.schema.json", generate::<Config>()),
             ("prek-hooks.schema.json", generate::<Manifest>()),
+            ("prek-include.schema.json", generate::<IncludedFile>()),
         ];
 
         for (filename, schema_string) in schemas {
