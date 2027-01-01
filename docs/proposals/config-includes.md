@@ -54,6 +54,15 @@ hooks a repository runs only change through a commit to that repository.
 
 `includes` is an optional top-level list in the project config.
 
+=== "prek.toml"
+
+    ```toml
+    includes = [
+      "ci/hooks/base.yaml",
+      { repo = "https://github.com/org/prek-shared", rev = "v1.4.0", path = "python.yaml" },
+    ]
+    ```
+
 === ".pre-commit-config.yaml"
 
     ```yaml
@@ -62,15 +71,6 @@ hooks a repository runs only change through a commit to that repository.
       - repo: https://github.com/org/prek-shared
         rev: v1.4.0
         path: python.yaml
-    ```
-
-=== "prek.toml"
-
-    ```toml
-    includes = [
-      "ci/hooks/base.yaml",
-      { repo = "https://github.com/org/prek-shared", rev = "v1.4.0", path = "python.yaml" },
-    ]
     ```
 
 |  | Local file | Git repository |
@@ -86,6 +86,8 @@ hooks a repository runs only change through a commit to that repository.
 - Files ending in `.toml` are read as TOML. All others are read as YAML.
 - A local file can also be written as a table, `path: ci/hooks/base.yaml`. In TOML,
   this is the form to use in `[[includes]]` tables.
+- In `pyproject.toml` and `Cargo.toml`, `includes` goes into the same table as the
+  other `prek` settings, for example `[tool.prek]`.
 - URLs are not supported as strings. The error suggests a Git include.
 - A local file in the same repository must be tracked and have no unstaged changes
   when `prek` checks staged files, like the project config. This makes sure that a
@@ -126,14 +128,15 @@ repos:
 To publish it, validate the file and tag a release:
 
 ```console
-$ prek validate-config --include python.yaml
+$ prek validate-config --include --full python.yaml
 $ git tag v1.4.0
 $ git push origin main v1.4.0
 ```
 
 `--include` is a new flag that checks the file in its role as an included file.
 Without it, `validate-config` accepts project settings that every consumer would
-then reject.
+then reject. The existing `--full` flag also checks hooks from repositories that
+are not cached yet.
 
 Projects adopt a release by changing `rev`, by hand or with `prek update`. These
 changes can break a project that adopts them, so mention them in release notes:
@@ -159,10 +162,18 @@ Project settings are errors because both alternatives are surprising. Ignoring
 `exclude: ^vendor/` would run the hooks on vendored code. Applying it would let
 one include change how unrelated hooks behave.
 
+`pyproject.toml` and `Cargo.toml` cannot be included, because the settings in them
+configure their own project.
+
 ### Paths
 
-Paths that hooks use belong to the **project**, not to the shared file. Suppose
-`service/.pre-commit-config.yaml` includes `../shared/base.yaml`:
+| Path | Starts from |
+| -- | -- |
+| A relative path in `entry` or `args` | the **project** |
+| `{config_dir}` in `entry` or `args` | the folder of the **shared file** |
+| A relative `repo:` path | the folder of the **shared file** |
+
+Suppose `service/.pre-commit-config.yaml` includes `../shared/base.yaml`:
 
 ```yaml
 # shared/base.yaml
@@ -172,19 +183,24 @@ repos:
       - id: lint
         name: Lint
         language: system
-        entry: ./scripts/lint.sh  # service/scripts/lint.sh
-  - repo: ../hook-repo            # hook-repo, next to shared
+        entry: ./scripts/lint.sh                # service/scripts/lint.sh
+      - id: license
+        name: License headers
+        language: system
+        entry: "{config_dir}/check-license.sh"  # shared/check-license.sh
+  - repo: ../hook-repo                          # hook-repo, next to shared
     rev: v1.0.0
     hooks:
       - id: format
 ```
 
-A `repo:` path is the exception: it is relative to the included file. In a Git
-include, `repo:` cannot be a filesystem path or a `file://` URL at all, because
-the shared file cannot know the layout of the machine that uses it.
+`{config_dir}` already exists and is the folder of the config file. With includes,
+it is the folder of the file that lists the hook. A shared file can therefore ship
+its own scripts and rule files. In a Git include, they are read from the cached
+clone, so hooks must not write there.
 
-To share a script across repositories, publish it in a hook repository and list
-that repository in the shared file.
+In a Git include, `repo:` cannot be a filesystem path or a `file://` URL, because
+the shared file cannot know the layout of the machine that uses it.
 
 ## How hooks are combined
 
@@ -233,7 +249,7 @@ Some cases are not duplicates:
 | -- | -- |
 | `prek run`, `list`, `exec`, `prepare-hooks` | Included hooks are treated like the project's own. |
 | `prek install` | Does not read includes, except with the existing `--prepare-hooks` flag. |
-| `prek validate-config` | Also checks included files and duplicate hooks. Clones Git includes if needed. |
+| `prek validate-config` | Also checks included files and duplicate hooks. Git includes that are not cached are skipped with a warning, unless `--full` is used. |
 | `prek update` | Updates the `rev` of Git includes. Does not edit included files. |
 | `prek cache gc` | Keeps everything that included hooks use. Never clones. |
 | Shell completion | Offers included hooks that are available without cloning. |
@@ -273,15 +289,13 @@ That command already works today. It does not use the `update` settings of the
 project config, so options such as `--freeze` have to be passed again or set in
 the user-level configuration.
 
-`prek update` cannot update everything:
+`prek update` stops with an error when it cannot edit a `rev`:
 
-- **Inherited `rev` in YAML.** If a config has a Git include and a hook repository
-  or Git include in it gets its `rev` through a merge key or an alias of the whole
-  entry, `prek update` stops with an error for that config. Anchors used for
-  anything else are fine.
-- **`--freeze` with inline TOML tables.** A Git include written as `{ ... }` is left
-  unchanged, and a warning says that it was not frozen. Write it as an
-  `[[includes]]` table instead.
+- **YAML.** In a config with Git includes, every `rev` must be on its own line in the
+  entry it belongs to. It cannot come from a merge key or an alias. Anchors used
+  for anything else are fine.
+- **TOML with `--freeze`.** `rev` must be on its own line, as it must be for hook
+  repositories today. Write the Git include as an `[[includes]]` table.
 
 ## When something goes wrong
 
@@ -289,7 +303,7 @@ the user-level configuration.
 | -- | -- |
 | An entry has an unknown key or is a URL string | Error |
 | Local file is missing or not a regular file | Error |
-| Included file is invalid or contains a forbidden key | Error |
+| Included file is invalid, contains a forbidden key, or is a `pyproject.toml` or `Cargo.toml` | Error |
 | Git repository cannot be cloned | Error |
 | Git repository was cloned before and is now unreachable | Works, using the existing clone |
 | `path` does not exist at `rev` | Error |
@@ -339,6 +353,8 @@ repeat the advice in [Choosing a `rev`](#choosing-a-rev).
   run on files in subprojects. That is simpler when the hooks can run from the
   root. Includes help when they must run in each project's directory, or when only
   some projects want them.
+- **A shared config with `prek -c`.** This replaces the project's config instead of
+  adding to it, and the file has to be on the machine already.
 - **Copying files with a sync tool.** This works with `pre-commit` too, but it
   needs extra tooling and leaves a full copy to review in every repository.
 - **Git includes only.** Projects in one repository would have to reference their
@@ -365,6 +381,9 @@ because some of them are hard to change once people depend on them.
 4. **Should `repos` become optional when `includes` is present?**
    *Recommendation:* yes. Requiring `repos: []` would make `pre-commit` pass
    without running anything.
+5. **Should `{config_dir}` mean the folder of the shared file or of the project?**
+   *Recommendation:* the shared file, so that it can ship its own scripts and rule
+   files. Relative paths already cover files in the project.
 
 ## Not included in this proposal
 

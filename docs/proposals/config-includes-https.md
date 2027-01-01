@@ -50,6 +50,8 @@ An entry is a URL string, or a table with `url` and an optional `sha256`.
   because they can contain tokens.
 - `sha256` is the digest of the file's exact bytes, as printed by `sha256sum`.
 - A URL whose path ends in `.toml` is read as TOML. All others are read as YAML.
+- `{config_dir}` is an error in a file fetched over HTTPS, because only that one file
+  is downloaded. Use a Git include to ship scripts or rule files with it.
 
 ## Without `sha256`
 
@@ -76,7 +78,8 @@ invalid content. Machines with a copy keep working and are told to upgrade.
 
 ### What this means for CI
 
-A fresh CI runner has no cached copy, so it always falls in the last column:
+Unless a job restores the `prek` cache from an earlier run, it has no cached copy
+and always falls in the last column:
 
 - An outage of the server fails every CI job that uses the include.
 - The job runs whatever the server returns. There is no earlier copy to compare
@@ -123,7 +126,8 @@ also mention that the include changed recently, so people know where to look.
 
 | Command | With HTTPS includes |
 | -- | -- |
-| `prek run`, `list`, `exec`, `prepare-hooks`, `validate-config` | Fetch when needed. |
+| `prek run`, `list`, `exec`, `prepare-hooks` | Fetch when needed. |
+| `prek validate-config` | Skips files that are not cached, with a warning. Fetches them with `--full`. |
 | `prek update` | Leaves `url` and `sha256` unchanged. |
 | `prek cache gc` | Removes cached files that no tracked config uses. Never fetches. |
 | Shell completion | Uses cached files only. Never fetches. |
@@ -186,6 +190,9 @@ downloads.
   expired. The failure time is recorded separately to delay the next attempt.
 - **Timeouts.** The limits cover the whole operation, including DNS and
   redirects. The shared HTTP client only limits connecting and inactivity.
+- **Cache key in CI.** `prek cache config-hash` cannot see that the content of an
+  unpinned URL changed. CI then restores an older cache and rebuilds the missing
+  environments on every run, which is slower but still correct.
 - **Garbage collection.** Cached files are not linked to the config that needed
   them. If any tracked config cannot be read, `prek cache gc` keeps all cached
   includes.
