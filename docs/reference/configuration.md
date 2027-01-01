@@ -62,9 +62,10 @@ Any key starting with `x-` (a lowercase `x` followed by a hyphen) is silently ig
 
 ## Top-level keys
 
-### `repos` (required)
+### `repos`
 
-A list of hook repositories.
+A list of hook repositories. Required, unless the project config has a non-empty
+[`includes`](#includes) list.
 
 Each entry is one of:
 
@@ -74,6 +75,124 @@ Each entry is one of:
 - `repo: builtin` for `prek`'s built-in fast hooks
 
 See [Repo entries](#repo-entries).
+
+<a id="prek-only-includes"></a>
+
+### `includes`
+
+!!! warning "prek-only"
+
+    `pre-commit` and older versions of `prek` do not know `includes`. If the config
+    also has `repos`, they print a warning and **run without the included hooks**, so
+    a CI job can pass without checking anything.
+
+    Leave out `repos` to make them fail instead. You can move the project's own hooks
+    into a local include. Otherwise, set
+    [`minimum_prek_version`](#prek-only-minimum-prek-version-config), which makes older
+    versions of `prek` ask for an upgrade, and make sure that CI runs `prek`.
+
+A list of files whose hooks are added to this project.
+
+- Type: list of paths and mappings
+- Default: empty list
+
+=== "prek.toml"
+
+    ```toml
+    includes = [
+      "ci/hooks/base.yaml",
+      { repo = "https://github.com/org/prek-shared", rev = "v1.4.0", path = "python.yaml" },
+    ]
+    ```
+
+=== ".pre-commit-config.yaml"
+
+    ```yaml
+    includes:
+      - ci/hooks/base.yaml
+      - repo: https://github.com/org/prek-shared
+        rev: v1.4.0
+        path: python.yaml
+    ```
+
+Each entry is one of:
+
+- A **local file**, written as a path or as a mapping that only contains `path`.
+  Relative paths start from the config file, and `~` is expanded.
+- A **file in a Git repository**, written as a mapping with `repo`, `rev`, and `path`.
+  `repo` and `rev` accept the same values as for a
+  [remote repository](#remote-repository). `path` is relative to the root of that
+  repository and must name a regular file inside it.
+
+Files ending in `.toml` are read as TOML. All others are read as YAML. Listing the
+same file twice is an error.
+
+When `prek` checks staged files, a local file in the same repository must be tracked
+and have no unstaged changes, like the project config. Files outside the repository or
+in a submodule are not checked.
+
+#### Included files
+
+An included file is a reusable list of hooks, not another project config:
+
+| Key | In an included file |
+| -- | -- |
+| `repos` | Required. Same format as in a project config. |
+| `priorities` | Allowed. Names are resolved within the file that defines the hook. |
+| `minimum_prek_version` | Allowed, and enforced as usual. |
+| `ci`, `minimum_pre_commit_version`, `x-*` | Ignored, as in a project config. |
+| `includes` | Error. Includes cannot be nested. |
+| Any other project setting, such as `exclude` or `default_stages` | Error. |
+
+The settings of the project apply to every included hook. `pyproject.toml` and
+`Cargo.toml` cannot be included.
+
+To check a file by these rules, run
+[`prek validate-config --include <FILE>`](cli.md#prek-validate-config). For completion
+and validation in an editor, use the
+[JSON Schema for included files](https://raw.githubusercontent.com/j178/prek/main/prek-include.schema.json).
+
+Paths in an included file start from different folders:
+
+| Path | Starts from |
+| -- | -- |
+| A relative path in `entry` or `args` | the project |
+| `{config_dir}` in `entry` or `args` | the folder of the included file |
+| A relative `repo:` path | the folder of the included file |
+
+In a file from a Git repository, `{config_dir}` is inside the cached clone, so hooks must
+not write there. `repo:` cannot be a filesystem path or a `file://` URL in such a file.
+
+#### How hooks are combined
+
+Included hooks run before the project's own hooks, in the order the files are listed.
+A hook without a [`priority`](#priority) gets one from its position in this combined
+list. Updating an include can therefore change when a hook with a fixed priority runs
+relative to the others. In a project that sets any `priority`, set one on every hook
+whose order matters.
+
+A hook `id` or `alias` may only be used in one file of a project. Duplicates are errors,
+and a project cannot override or leave out an included hook. Repeating a hook within one
+file is allowed.
+
+`prek run` warns about an included hook that only runs in stages missing from
+[`default_install_hook_types`](#default_install_hook_types), because
+`prek install` does not set up the Git hook it needs.
+
+#### Updating includes
+
+[`prek update`](cli.md#prek-update) updates the `rev` of Git includes. A new revision is
+accepted only if `path` is a valid included file there. Two kinds of `rev` cannot be
+edited and are errors:
+
+- In a YAML config with Git includes, every `rev` must be on its own line of the entry it
+  belongs to. It cannot come from an anchor, an alias, or a merge key.
+- In TOML, `--freeze` needs `rev` on its own line. Write the entry as an `[[includes]]`
+  table.
+
+Included files are not edited. To update the hook repositories in a local include, run
+`prek update --config ci/hooks/base.yaml`. This does not use the
+[`update`](#update) settings of the project config.
 
 ### `priorities`
 
@@ -87,11 +206,11 @@ integer.
 
 - Type: mapping from string to non-negative integer
 - Default: empty mapping
-- Scope: the current project configuration only
+- Scope: the file that declares them, which is the project config or an [included file](#includes)
 - Aliases: non-empty, case-sensitive strings without whitespace
 
 Different aliases may map to the same integer. Unused declarations are allowed. Referencing an
-alias that is not declared in the current configuration is an error.
+alias that is not declared in the same file is an error.
 
 <a id="top-level-files"></a>
 
